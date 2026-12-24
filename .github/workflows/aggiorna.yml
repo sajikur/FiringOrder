@@ -25,7 +25,8 @@ jobs:
           if cmp -s /tmp/su/firing-order.cpp original/firing-order.cpp && [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "Nessuna novita'"; echo "fare=no" >> "$GITHUB_OUTPUT"; exit 0; fi
           cp /tmp/su/firing-order.cpp /tmp/su/LICENSE original/
           printf '{"commit":"%s","data":"%s"}\n' "$(git -C /tmp/su rev-parse --short=7 HEAD)" "$(git -C /tmp/su log -1 --format=%cs)" > original/VERSIONE.json
-          N=$(curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/versione.json" | python3 -c 'import json,sys;print(int(json.load(sys.stdin)["build"])+1)')
+          C=$(curl -sSL --retry 3 -o /tmp/v.json -w '%{http_code}' "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/versione.json")
+          case $C in 200) N=$(python3 -c 'import json;print(int(json.load(open("/tmp/v.json"))["build"])+1)');; 404) N=4;; *) echo "::error::Risposta $C da GitHub"; exit 1;; esac
           echo "fare=si" >> "$GITHUB_OUTPUT"; echo "n=$N" >> "$GITHUB_OUTPUT"
       - name: Strumenti
         if: steps.novita.outputs.fare == 'si'
