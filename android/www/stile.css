@@ -1,0 +1,5 @@
+@font-face{font-family:B;src:url(BarlowCondensed-Medium.ttf);font-weight:500}@font-face{font-family:B;src:url(BarlowCondensed-SemiBold.ttf);font-weight:600}@font-face{font-family:T;src:url(Barlow-Medium.ttf)}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+:root{--bg:#17191a;--p:#212425;--p2:#2d3132;--l:#4b5152;--c:#f1e8d2;--m:#a3a395;--o:#ff5b1f;--a:#ffb000;--g:#7fd069;--r:#e5322d;--b:#6fb7d6}
+html,body{height:100%;background:var(--bg);color:var(--c);font:500 17px B,sans-serif;overflow:hidden;overscroll-behavior:none}
+button{font:600 17px B,sans-serif;color:var(--c);background:var(--p2);border:0;border-radius:8px;padding:0 12px;min-height:44px}button:active{background:#44494a}

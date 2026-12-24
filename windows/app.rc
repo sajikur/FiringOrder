@@ -1,0 +1,25 @@
+#include <windows.h>
+1 ICON "app.ico"
+1 24 "app.manifest"
+101 RCDATA "fonts/BarlowCondensed-Medium.ttf"
+102 RCDATA "fonts/BarlowCondensed-SemiBold.ttf"
+103 RCDATA "fonts/Barlow-Medium.ttf"
+1 VERSIONINFO
+FILEVERSION 1,2,FO_BUILD,0
+PRODUCTVERSION 1,2,FO_BUILD,0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "041004B0"
+  BEGIN
+   VALUE "FileDescription", "Firing Order - simulatore di motori"
+   VALUE "ProductName", "Firing Order GUI"
+   VALUE "FileVersion", "1.2"
+   VALUE "LegalCopyright", "Simulatore: Meenic (MIT)"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x410, 1200
+ END
+END
