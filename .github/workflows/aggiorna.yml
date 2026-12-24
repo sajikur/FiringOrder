@@ -1,5 +1,6 @@
 name: Segui l'originale
 # Ogni 6 ore guarda se Meenic ha cambiato il simulatore. Se si', ricompila, prova tutto e pubblica.
+# Parte anche a mano (Actions, Segui l'originale, Run workflow) o quando cambiano le app.
 # Se una prova fallisce non pubblica nulla: le app restano alla versione che funziona.
 # Il codice dell'originale gira solo nel lavoro "compila", che non vede la chiave di firma e non puo' scrivere nel repository.
 on:
