@@ -51,6 +51,7 @@ static const std::vector<Card>& cards() {
         {"2.0 TSI EA888", L"2.0 TSI", L"2 litri turbo EA888, turbina pronta e doppia frizione", 1, {1,3,4,2}, SLine},
         {"VW Type 1 Flat-four", L"Volkswagen boxer ad aria", L"1,6 litri raffreddato ad aria, borbotta e ticchetta", 1, {1,4,3,2}, STwoRow},
         {"Twin-rotor Rotary", L"Rotativo birotore", L"1,3 litri, due rotori, minimo scoppiettante", 2, {1,2}, SRotary},
+        {"4-Rotor Wankel", L"Wankel a quattro rotori", L"2,6 litri, 9.500 giri, l'urlo di Le Mans", 2, {1,2,3,4}, SRotary},
         {"Cruiser V-twin", L"Bicilindrico cruiser", L"1,8 litri, V di 45 gradi, battito irregolare", 2, {1,2}, SVee},
         {"Superbike Four", L"Superbike", L"1 litro, 14.000 giri, scarico da gara", 2, {1,3,4,2}, SLine},
         {"Street Triple", L"Street Triple", L"Tre cilindri da 765 cc, ringhia in basso e urla in alto", 2, {1,2,3}, SLine},
@@ -74,8 +75,8 @@ static void buildItems() {
         used[i] = true; items.push_back({(int)i, c.name, c.blurb, c.group, c.shape, c.order, {}});
     }
     for (size_t i = 0; i < specs.size(); ++i) if (!used[i]) {                  // motori aggiunti in futuro all'originale
-        std::vector<int> o; for (size_t k = 0; k < specs[i].cyl.size(); ++k) o.push_back((int)k + 1);
-        items.push_back({(int)i, widen(specs[i].name), widen(specs[i].blurb), 4, SLine, o, {}});
+        const bool rot = specs[i].kind == Kind::Rotary; std::vector<int> o; for (size_t k = 0; k < std::max<size_t>(1, rot ? specs[i].cyl.size() / 3 : specs[i].cyl.size()); ++k) o.push_back((int)k + 1);
+        items.push_back({(int)i, widen(specs[i].name), widen(specs[i].blurb), 4, rot ? SRotary : SLine, o, {}});
     }
 }
 
@@ -401,8 +402,9 @@ static void engineArt(Graphics& g) {
     const F X0 = 272, W = 688, CX = X0 + W / 2; const int n = (int)it.order.size();
     auto phase = [&](int k) { double a = std::fmod(A.vis - s.cyl[k].fireDeg, cyc); return a < 0 ? a + cyc : a; };
     if (it.shape == SRotary) {
-        for (int r = 0; r < 2; ++r) {
-            const F cx = CX + (r ? 105 : -105), cy = 634, R = 58, e = 8.5f; const double sh = A.vis - r * 180.0; const double th = (90 + sh) * PI / 180, al = th / 3; const double a = sh - 360 * std::floor(sh / 360);
+        const F step = n > 2 ? std::min(150.f, 640.f / n) : 210.f;
+        for (int r = 0; r < n; ++r) {
+            const F cx = CX + (r - (n - 1) / 2.f) * step, cy = 634, R = 58, e = 8.5f; const double sh = A.vis - r * 360.0 / n; const double th = (90 + sh) * PI / 180, al = th / 3; const double a = sh - 360 * std::floor(sh / 360);
             auto P = [&](double x, double y) { return PointF(cx + (F)y, cy + (F)x); };            // asse lungo in verticale
             PointF h[73]; for (int i = 0; i < 73; ++i) { const double f = i * PI / 36; h[i] = P((e * cos(3 * f) + (R + 1.5) * cos(f)), (e * sin(3 * f) + (R + 1.5) * sin(f))); }
             { gp::Pen p(C(0x5A6061), 9); p.SetLineJoin(gp::LineJoinRound); g.DrawPolygon(&p, h, 72); gp::SolidBrush b(C(0x111313)); g.FillPolygon(&b, h, 72); }
@@ -410,7 +412,7 @@ static void engineArt(Graphics& g) {
             gp::GraphicsPath t; const double ox = e * cos(th), oy = e * sin(th);
             for (int k = 0; k < 3; ++k) { const double v0 = al + k * 2 * PI / 3, v1 = v0 + 2 * PI / 3, vm = (v0 + v1) / 2; t.AddCurve(std::array<PointF, 3>{P(ox + R * cos(v0), oy + R * sin(v0)), P(ox + R * 0.70 * cos(vm), oy + R * 0.70 * sin(vm)), P(ox + R * cos(v1), oy + R * sin(v1))}.data(), 3); }
             t.CloseFigure(); gp::SolidBrush b(C(0xC9C6B8)); g.FillPath(&b, &t); PointF c = P(ox, oy); disc(g, c.X, c.Y, 22, C(0x55595A)); disc(g, c.X, c.Y, 17, C(0xE0DCCB)); disc(g, cx, cy, 9, C(0x3A3F40));
-            text(g, r ? L"2" : L"1", Semi, 14, cx + (r ? 72 : -72), cy, C(on && a < 100 ? AMBER : MUTE), 0);
+            text(g, std::to_wstring(r + 1), Semi, 14, cx + (n == 2 && r ? 72 : -72), cy, C(on && a < 100 ? AMBER : MUTE), 0);
         }
     } else if (it.shape == SRadial) {
         const F cx = CX, cy = 634; for (int k = 0; k < n; ++k) cylinder(g, cx, cy, (F)((it.order[k] - 1) * 360.0 / n), 66, 24, 17, phase(k), cyc, on, it.order[k]);
@@ -468,7 +470,7 @@ static void panel(Graphics& g, RectF r) { box(g, r, 10, C(PANEL)); }
 static void miniLayout(Graphics& g, const Item& it, F right, F y, Color c) {
     const int n = (int)it.order.size(); const F d = 5.5f, r = 1.9f;
     if (it.shape == SRadial) { for (int i = 0; i < n; ++i) disc(g, right - 8 + 7 * (F)sin(i * 2 * PI / n), y - 7 * (F)cos(i * 2 * PI / n), 1.6f, c); return; }
-    if (it.shape == SRotary) { for (int i = 0; i < 2; ++i) { const F x = right - 4 - i * 13; PointF p[3] = {{x, y - 5}, {x - 5, y + 4}, {x + 5, y + 4}}; gp::SolidBrush b(c); g.FillPolygon(&b, p, 3); } return; }
+    if (it.shape == SRotary) { for (int i = 0; i < (int)it.order.size(); ++i) { const F x = right - 4 - i * 13; PointF p[3] = {{x, y - 5}, {x - 5, y + 4}, {x + 5, y + 4}}; gp::SolidBrush b(c); g.FillPolygon(&b, p, 3); } return; }
     if (it.shape == SLine) { for (int i = 0; i < n; ++i) disc(g, right - 2 - i * d, y, r, c); return; }
     for (int i = 0; i < n; ++i) disc(g, right - 2 - (i / 2) * d, y + (i % 2 ? 3.2f : -3.2f), r, c);
 }
@@ -486,7 +488,7 @@ static void drawStatic(Graphics& g) {
     dialFace(g, tach()); dialFace(g, speedo());
     text(g, L"potenza", Med, 14, 694, 477, C(MUTE), 0); text(g, L"coppia", Med, 14, 800, 477, C(MUTE), 0); text(g, L"aspirazione", Med, 14, 906, 477, C(MUTE), 0);
     panel(g, RectF(272, 516, 688, 228));
-    text(g, item().shape == SRotary ? L"Due rotori" : item().order.size() == 1 ? L"Un cilindro" : L"Ordine di scoppio", Med, 15, 290, 534, C(MUTE));
+    text(g, item().shape == SRotary ? (item().order.size() == 2 ? wstring(L"Due rotori") : item().order.size() == 4 ? wstring(L"Quattro rotori") : std::to_wstring(item().order.size()) + L" rotori") : item().order.size() == 1 ? wstring(L"Un cilindro") : wstring(L"Ordine di scoppio"), Med, 15, 290, 534, C(MUTE));
     if (item().shape != SRotary) {
         if (item().order.size() > 1) { F x = 402; const F step = std::min(23.f, 246.f / item().order.size()); for (int o : item().order) { text(g, std::to_wstring(o), Semi, 16, x, 534, C(CREAM), 0); x += step; } }
         const wchar_t* two[] = {L"Scoppio", L"Scarico", L"Aspirazione", L"Compressione"}; const unsigned col[] = {ORANGE, 0x77756B, BLUE, 0x3D7F9E}; F x = 944;

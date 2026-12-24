@@ -1,20 +1,23 @@
 name: Segui l'originale
 # Ogni 6 ore guarda se Meenic ha cambiato il simulatore. Se si', ricompila, prova tutto e pubblica.
 # Se una prova fallisce non pubblica nulla: le app restano alla versione che funziona.
+# Il codice dell'originale gira solo nel lavoro "compila", che non vede la chiave di firma e non puo' scrivere nel repository.
 on:
   schedule: [{cron: '23 */6 * * *'}]
   workflow_dispatch:
   push:
     branches: [main]
     paths: ['windows/**', 'android/**', 'strumenti/**', '.github/workflows/**']
-permissions: {contents: write, actions: write}
+permissions: {contents: read}
 concurrency: {group: pubblica, cancel-in-progress: false}
 jobs:
-  aggiorna:
+  compila:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs: {fare: '${{ steps.novita.outputs.fare }}', n: '${{ steps.novita.outputs.n }}'}
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
       - name: Cerca novita'
         id: novita
         run: |
@@ -22,27 +25,48 @@ jobs:
           if cmp -s /tmp/su/firing-order.cpp original/firing-order.cpp && [ "$GITHUB_EVENT_NAME" = schedule ]; then echo "Nessuna novita'"; echo "fare=no" >> "$GITHUB_OUTPUT"; exit 0; fi
           cp /tmp/su/firing-order.cpp /tmp/su/LICENSE original/
           printf '{"commit":"%s","data":"%s"}\n' "$(git -C /tmp/su rev-parse --short=7 HEAD)" "$(git -C /tmp/su log -1 --format=%cs)" > original/VERSIONE.json
-          N=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/versione.json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["build"]+1)' || echo 3)
+          N=$(curl -fsSL --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/versione.json" | python3 -c 'import json,sys;print(int(json.load(sys.stdin)["build"])+1)')
           echo "fare=si" >> "$GITHUB_OUTPUT"; echo "n=$N" >> "$GITHUB_OUTPUT"
       - name: Strumenti
         if: steps.novita.outputs.fare == 'si'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends g++ g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 emscripten aapt zipalign apksigner dalvik-exchange libandroid-23-java openjdk-21-jdk-headless > /dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends g++ g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 emscripten aapt zipalign dalvik-exchange libandroid-23-java openjdk-21-jdk-headless > /dev/null
       - name: Compila e prova
         if: steps.novita.outputs.fare == 'si'
-        env: {KS_PASS: '${{ secrets.KS_PASS }}', KS_B64: '${{ secrets.KS_B64 }}'}
         run: |
-          umask 077; echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/k.jks"; export KS="$RUNNER_TEMP/k.jks"
           export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64; export PATH="$JAVA_HOME/bin:$PATH"
           strumenti/compila.sh ${{ steps.novita.outputs.n }} "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/"
-      - name: Pubblica
+      - uses: actions/upload-artifact@v4
         if: steps.novita.outputs.fare == 'si'
+        with: {name: app, path: "uscita/\noriginal/", retention-days: 5, if-no-files-found: error}
+  pubblica:
+    needs: compila
+    if: needs.compila.outputs.fare == 'si'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {contents: write}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: app, path: /tmp/app}
+      - name: Firma
+        env: {KS_PASS: '${{ secrets.KS_PASS }}', KS_B64: '${{ secrets.KS_B64 }}'}
+        run: |
+          [ -n "$KS_PASS" ] && [ -n "$KS_B64" ] || { echo "::error::Mancano i segreti KS_B64 e KS_PASS (Settings, Secrets and variables, Actions)"; exit 1; }
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends apksigner > /dev/null
+          mkdir -p uscita; cp /tmp/app/uscita/da-firmare.apk /tmp/app/uscita/FiringOrder.exe uscita/; cp /tmp/app/original/{firing-order.cpp,LICENSE,VERSIONE.json} original/
+          umask 077; echo "$KS_B64" | base64 -di > "$RUNNER_TEMP/k.jks"; export KS="$RUNNER_TEMP/k.jks"
+          strumenti/firma.sh ${{ needs.compila.outputs.n }}
+      - name: Pubblica
         env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          V=1.2.${{ steps.novita.outputs.n }}; git config user.name firing-order-bot; git config user.email bot@users.noreply.github.com
+          V=1.2.${{ needs.compila.outputs.n }}; git config user.name firing-order-bot; git config user.email bot@users.noreply.github.com
           git add original; git diff --cached --quiet || { git commit -qm "Simulatore originale $(cat original/VERSIONE.json)"; git push -q; }
           gh release create "v$V" uscita/FiringOrder.apk uscita/FiringOrder.exe uscita/versione.json --target "$(git rev-parse HEAD)" --latest --title "Firing Order $V" --notes "Simulatore di Meenic: $(cat original/VERSIONE.json)"
-      - name: Resta attivo
-        # GitHub spegne i controlli programmati dopo 60 giorni senza modifiche
-        if: github.event_name == 'schedule'
-        env: {GH_TOKEN: '${{ github.token }}'}
-        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/aggiorna.yml/enable" || true
+  resta-attivo:
+    # GitHub spegne i controlli programmati dopo 60 giorni senza modifiche
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions: {actions: write}
+    steps:
+      - env: {GH_TOKEN: '${{ github.token }}'}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/aggiorna.yml/enable"
