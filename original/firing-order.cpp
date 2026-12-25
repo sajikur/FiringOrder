@@ -278,7 +278,7 @@ struct EngineSpec {
 struct Telemetry {
     double rpm = 0, throttle = 0, pedal = 0, brake = 0, clutch = 1, map = 1, boost = 0, kmh = 0, kw = 0, nm = 0, slip = 0, g = 0;
     int  gear = 0;
-    bool running = false, limiter = false, shifting = false, clutchSlip = false, traction = false, launch = false;
+    bool running = false, starting = false, limiter = false, shifting = false, clutchSlip = false, traction = false, launch = false;
     bool automatic = false, tcOn = true;
 };
 
@@ -298,9 +298,9 @@ public:
     void setClutch(double c)   { clutchTarget = clampd(c, 0, 1); }              // 1 = pedal pushed down
     void setAutomatic(bool on) { automatic = on && !spec.propeller; }
     void setTraction(bool on)  { tcOn = on; }
-    void toggleIgnition()      { if (ignition) ignition = false; else start(); }
+    void toggleIgnition()      { if (ignition) { ignition = false; starter = 0; } else start(); }
     void setCold(double c)     { cold = c; }                                    // 0 = warmed up, 1 = stood overnight
-    void coldStart()           { neutral(); ignition = false; coolT = 0.4; }    // stops first, see warmUp()
+    void coldStart()           { neutral(); ignition = false; starter = 0; coolT = 0.4; }    // stops first, see warmUp()
     void start()               { ignition = true; starter = 5.0; startT = kickT = coolT = 0;
                                  catchT = motor.kick ? (cold > 0.5 ? KICK : 0) + 0.06 : 0.35 + motor.wait * cold + 0.30 * grit.uni(); }
     void warmStart()           { ignition = true; catchT = cold = 0; omega = spec.idle * 2 * PI / 60; }
@@ -338,7 +338,8 @@ public:
         t.map = pPlenum / PATM; t.boost = boost / 1e5;
         t.kmh = vel * 3.6; t.nm = showT; t.kw = std::max(0.0, showT * omega / 1000);
         t.gear = shifting && swapped ? shiftTo : gear;
-        t.running = ignition && rpm() > spec.idle * 0.5; t.limiter = limiting;
+        t.starting = ignition && (starter > 0 || rpm() < spec.idle * 0.35);
+        t.running = ignition && !t.starting; t.limiter = limiting;
         t.shifting = shifting; t.clutchSlip = gear > 0 && !shifting && !locked && pedal > 0.03 && ignition;
         t.slip = slip; t.g = accel / 9.81; t.traction = tcCut > 0.08; t.launch = launchHold; t.automatic = automatic; t.tcOn = tcOn;
         return t;
@@ -446,7 +447,7 @@ private:
     // gearbox and clutch
     int    gear = 0, shiftFrom = 0, shiftTo = 0, queued = 0;
     bool   shifting = false, swapped = false, quick = false, locked = false, automatic = false, launchHold = false;
-    double shiftT = 0, bite = 1, twist = 0, shaftT = 0, autoWait = 0, userHold = 0, matchedT = 0;
+    double shiftT = 0, bite = 1, twist = 0, shaftT = 0, autoWait = 0, userHold = 0, matchedT = 0, flatT = 0;
     // car
     double vel = 0, accel = 0, wheel = 0, slip = 0, tyreF = 0, gTop = 1, tcCut = 0, tcHeld = 0, showT = 0;
     bool   tcOn = true;
@@ -632,7 +633,7 @@ private:
                 cutSpark = !(swapped && omega < wt * 1.05) && shiftT < S * 1.2 + 0.15;
                 open = S * 0.3; close = S * 0.6;
                 biteTo = swapped ? 1 : 0;
-                if (!swapped && bite < 0.1 && shiftT > S * 0.5) { swapGear(); locked = true; }
+                if (!swapped && bite < 0.1 && shiftT > S * 0.5) { swapGear(); locked = wt > idleW * 1.1; }
                 if (swapped && bite > 0.99 && !cutSpark) finishShift();
             } else if (shiftTo > shiftFrom && shiftFrom > 0) {                              // foot lifts, clutch, lever, clutch, foot down
                 want = swapped ? pedal * smooth01((bite - 0.25) / 0.6) : 0;
@@ -662,13 +663,15 @@ private:
         want *= 1 - 0.8 * tcCut;
     }
     void automaticShifts() {
-        if (autoWait > 0) { autoWait -= DT; return; }
+        if (autoWait > 0) { autoWait -= DT; flatT = 0; return; }
         const double red = spec.redline, r = rpm();
         if (!ignition || r < spec.idle * 0.7) return;
         if (gear == 0) { if (pedal > 0.03) shift(+1); return; }
         const double up = std::max(spec.idle * 1.8, red * (0.29 + 0.685 * pedal));
         const double down = red * std::max(0.17 + 0.55 * pedal, brake > 0.1 ? 0.32 + 0.34 * brake : 0.0);
-        if (gear < spec.gears && locked && pedal > 0.02 && r > up && std::fabs(slip) < 0.25) shift(+1);
+        // Some cars run out of pull before they reach `up`.
+        flatT = pedal > 0.02 && brake < 0.05 && r > red * 0.8 && accel < 0.1 ? flatT + DT : 0;
+        if (gear < spec.gears && locked && pedal > 0.02 && (r > up || flatT > 0.5) && std::fabs(slip) < 0.25) shift(+1);
         else if (gear > 1 && gearRpm(gear - 1) < down) shift(-1);
     }
 
@@ -2317,7 +2320,7 @@ static int runInteractive() {
                           : std::fabs(t.slip) > 0.3 && t.kmh > 1 ? (t.slip > 0 ? "\x1b[1;38;5;196mwheelspin\x1b[0m" : "\x1b[1;38;5;196mwheels locking\x1b[0m")
                           : t.traction ? "\x1b[38;5;214mtraction control\x1b[0m"
                           : t.clutchSlip ? "\x1b[38;5;245mclutch slipping\x1b[0m" : "";
-        std::snprintf(line, sizeof line, "  %s  %s  %s", t.running ? "\x1b[38;5;78mengine running\x1b[0m" : "\x1b[38;5;214mengine off (E to start)\x1b[0m",
+        std::snprintf(line, sizeof line, "  %s  %s  %s", t.running ? "\x1b[38;5;78mengine running\x1b[0m" : t.starting ? "\x1b[38;5;214mengine starting\x1b[0m" : "\x1b[38;5;214mengine off (E to start)\x1b[0m",
                       isRec ? "\x1b[38;5;196m\u25CF recording\x1b[0m " : "", doing);
         put(line);
         put("");
