@@ -315,7 +315,7 @@ public:
 
     // Engines with another seed differ a little, like two cars of the same model.
     explicit Engine(const EngineSpec& s, bool calibrate = true, uint32_t seed = 0) : spec(s) {
-        for (Rng* r : {&rng, &camNoise, &grit, &plates}) r->s *= 2 * seed + 1;    // odd, so never 0
+        for (Rng* r : {&rng, &camNoise, &grit, &plates, &airRng}) r->s *= 2 * seed + 1;    // odd, so never 0
         build();
         if (calibrate) calibrateLevels();
     }
@@ -387,7 +387,33 @@ public:
     }
     double rpm() const { return omega * 60 / (2 * PI); }
 
+    // Stereo wind at the output rate. The two ears share the low frequencies.
+    void airflow(int mic, double& left, double& right) {
+        if (vel <= 0 || still <= 0) { left = right = 0; return; }
+        const double slow = 440 * drift[1].lp(drift[0].lp(airRng.bi()));
+        const double fast = 175 * buffet[1].lp(buffet[0].lp(airRng.bi()));
+        const double gust = clampd(1 + 0.087 * slow + 0.032 * fast, 0.55, 1.55);
+        const double speed = vel * (3.6 / 130);     // 1 at 130 km/h
+        const double v = speed * (0.7 + 0.3 * gust);
+        const double level = 0.174 * still * gust * v * v * (2 * v / (1 + v * v));
+        const double tone = (mic == 2 ? 0.74 : mic == 1 ? 0.94 : 1.32) * (0.55 + 0.45 * v);
+        const double core = airRng.bi();
+        auto ear = [&](Air& a) {
+            const double side = airRng.bi();
+            const double motion = clampd(1 + 34 * a.sway.lp(airRng.bi()), 0.55, 1.55);
+            const double x = core + a.split.hp(side - core);
+            a.roof.a = (2 * PI / RATE) * 125 * tone;
+            a.glass.a = (2 * PI / RATE) * 410 * tone;
+            const double pressure = a.glass.lp(a.roof.lp(a.cut.hp(x)));
+            const double ripple = a.edge2.lp(a.edge1.lp(a.high.hp(side)));
+            return pressure + 0.10 * (mic == 2 ? 0.45 : 1) * tone * motion * ripple;
+        };
+        const double g = level * (mic == 2 ? 1.07 : mic == 1 ? 0.42 : 0.80);
+        left = g * ear(flow[0]); right = g * ear(flow[1]);
+    }
+
     double road = 0;             // tyres and wind, a fifth microphone signal written by step()
+    double wind = 0;             // wind in road, used for the recorder's level detector
     bool   inCabin = false;      // set by the microphone: inside a car the hiss stays steady at any load
 
     // One simulation step. Fills the exhaust (stereo), intake and mechanical signals.
@@ -450,7 +476,7 @@ public:
         if (spec.propeller) { double p = propSound(); exL += p; exR += p; }
         // Switched off and stopped: leftover pressure waves and the wind of a rolling car fade out.
         still = clampd(still + DT * (ignition || omega > 1 ? 10 : -1), 0, 1);
-        exL *= still; exR *= still; in *= still; mech *= still; road *= still;
+        exL *= still; exR *= still; in *= still; mech *= still; road *= still; wind *= still;
     }
 
 private:
@@ -483,6 +509,9 @@ private:
     Pipe duct;
     OnePole ductTip, inNoise;
     Rng rng;
+    Rng airRng{0xb5438f91u};
+    struct Air { OnePole split, cut, roof, glass, high, edge1, edge2, sway; } flow[2];
+    OnePole drift[2], buffet[2];
     Rng camNoise{0x94ac3721u}, grit, plates{0x5bd1e995u};
     double cam = 0, seat = 0;                     // injector knock: cam load, needle closing
     Biquad head, needle;
@@ -616,6 +645,12 @@ private:
         tickLp.set(5500); knockHp.set(700); mechLp.set(9000); ringLp1.set(1000); ringLp2.set(1000);
         kOpen = lpCoef(25); kClose = lpCoef(spec.shiftTime < 0.1 ? 18 : 11);
         bovLp.set(5200); bovHp.set(900); propLp.set(700); propHp.set(60); whLp.set(9000);
+        for (auto& f : drift) f.set(0.48, RATE);
+        for (auto& f : buffet) f.set(3, RATE);
+        for (auto& a : flow) {
+            a.split.set(490, RATE); a.cut.set(38, RATE); a.sway.set(1.6, RATE);
+            a.high.set(350, RATE); a.edge1.set(710, RATE); a.edge2.set(1500, RATE);
+        }
         roadLp.set(260); windLp.set(900); windHp.set(250); scrubLp.set(2600);
         sway.set(2.5); soft.set(2600); wet.set(3500); cheeks.bandpass(250, 1.1, SR);
         sq1.bandpass(815, 14, SR); sq2.bandpass(1240, 11, SR);
@@ -1576,7 +1611,8 @@ private:
     double roadSound() {
         if (muteExtras || spec.propeller) return 0;
         const double n = rng.bi(), sp = vel / 40;
-        double y = roadLp.lp(n) * (0.6 + 2.4 * loose) * std::min(1.5, sp) + windHp.hp(windLp.lp(n)) * (0.2 + 0.75 * loose) * sp * sp;
+        wind = windHp.hp(windLp.lp(n)) * (0.2 + 0.75 * loose) * sp * sp;
+        double y = roadLp.lp(n) * (0.6 + 2.4 * loose) * std::min(1.5, sp) + wind;
         // Tyres past their grip: scrub plus a wavering squeal.
         const double over = clampd((std::fabs(slip) - 0.16) * 4, 0, 1) * clampd(std::fabs(wheel - vel) / 2.0, 0, 1);
         sqEnv += (over - sqEnv) * DT * (over > sqEnv ? 25 : 12);
@@ -2084,17 +2120,40 @@ enum class Mic { Outside = 0, EngineBay = 1, Cabin = 2 };
 [[maybe_unused]] static const char* micName(int m) { return m == 0 ? "Outside" : (m == 1 ? "Engine bay" : "Cabin"); }
 
 class Studio {
+    struct Space {
+        Delay fdn[4], ground[2];
+        double fl[4]{};
+        OnePole fdLp[4], dcOut[2];
+        Biquad boom[2];
+        Space() {
+            const double len[4] = {0.0297, 0.0371, 0.0411, 0.0437};
+            for (int i = 0; i < 4; ++i) { fdn[i].init(len[i] * RATE); fl[i] = len[i] * RATE; fdLp[i].set(2600, RATE); }
+            ground[0].init(400); ground[1].init(400);
+            for (int c = 0; c < 2; ++c) {
+                dcOut[c].set(30, RATE); boom[c].bandpass(95, 0.9, RATE);
+            }
+        }
+        void run(double& L, double& R, int m, double wet) {
+            if (m == 2) { L += 0.9 * boom[0].run(L); R += 0.9 * boom[1].run(R); }
+            // reflection off the ground, then a small diffuse space
+            ground[0].write(L); ground[1].write(R);
+            if (m == 0) { L += 0.30 * ground[0].read(173); R += 0.30 * ground[1].read(191); }
+            double f[4], sum = 0;
+            for (int i = 0; i < 4; ++i) { f[i] = fdLp[i].lp(fdn[i].read(fl[i])) * 0.80; sum += f[i]; }
+            for (int i = 0; i < 4; ++i) fdn[i].write((i & 1 ? R : L) * 0.5 + f[i] - 0.5 * sum);
+            L += wet * (f[0] + f[2] - f[3]) * 1.4; R += wet * (f[1] + f[3] - f[2]) * 1.4;
+            L = dcOut[0].hp(L); R = dcOut[1].hp(R);
+        }
+    } scene, airPath;
+
 public:
     std::atomic<int> mic{0};
     std::atomic<double> volume{0.8};
     std::atomic<double> levelControl{1.0};       // 0 = off: idle is as quiet next to full throttle as it really is
 
     Studio() {
-        const double len[4] = {0.0297, 0.0371, 0.0411, 0.0437};
-        for (int i = 0; i < 4; ++i) { fdn[i].init(len[i] * RATE); fl[i] = len[i] * RATE; fdLp[i].set(2600, RATE); }
-        ground[0].init(400); ground[1].init(400);
         for (int c = 0; c < 2; ++c) {
-            dcOut[c].set(30, RATE); boom[c].bandpass(95, 0.9, RATE); wall[c].lowpass(620, 0.6, RATE); exLp[c].lowpass(1500, 0.6, RATE);
+            wall[c].lowpass(620, 0.6, RATE); exLp[c].lowpass(1500, 0.6, RATE);
         }
         inLp.lowpass(1500, 0.6, RATE); meLp.lowpass(1400, 0.6, RATE);
         // half-band low-pass that takes the 96 kHz simulation down to 48 kHz
@@ -2113,34 +2172,31 @@ public:
     void render(Engine& e, float* out, int frames, double fade0 = 1, double fade1 = 1) {
         const int m = mic.load();
         const double vol = volume.load(), power = -0.55 * levelControl.load();
+        const double roadLevel = m == 0 ? 0.6 : m == 1 ? 0.3 : 0.8;
+        const bool stereoWind = !e.spec.plain && !e.spec.propeller && !e.spec.flap;
         e.inCabin = m == static_cast<int>(Mic::Cabin);
         for (int n = 0; n < frames; ++n) {
             for (int k = 0; k < 2; ++k) {
                 double a, b, c, d; e.step(a, b, c, d);
-                hist[0][pos] = a; hist[1][pos] = b; hist[2][pos] = c; hist[3][pos] = d; hist[4][pos] = e.road;
+                hist[0][pos] = a; hist[1][pos] = b; hist[2][pos] = c; hist[3][pos] = d; hist[4][pos] = e.road; hist[5][pos] = e.wind;
                 pos = (pos + 1) % TAPS;
             }
-            double s[5] = {0, 0, 0, 0, 0};
+            double s[6]{};
             for (int i = 0; i < TAPS; ++i) {
                 int j = pos + i; if (j >= TAPS) j -= TAPS;
-                for (int q = 0; q < 5; ++q) s[q] += fir[i] * hist[q][j];
+                for (int q = 0; q < 6; ++q) s[q] += fir[i] * hist[q][j];
             }
             double L, R, wet;
-            if (m == 0)      { L = s[0] + 0.55 * s[2] + 0.8 * s[3]; R = s[1] + 0.55 * s[2] + 0.8 * s[3]; L += 0.6 * s[4]; R += 0.6 * s[4]; wet = 0.16; }
-            else if (m == 1) { double x = 1.5 * s[2] + 2.6 * s[3] + 0.3 * s[4]; L = 0.45 * exLp[0].run(s[0]) + x; R = 0.45 * exLp[1].run(s[1]) + x; wet = 0.10; }
+            if (m == 0)      { L = s[0] + 0.55 * s[2] + 0.8 * s[3]; R = s[1] + 0.55 * s[2] + 0.8 * s[3]; L += roadLevel * s[4]; R += roadLevel * s[4]; wet = 0.16; }
+            else if (m == 1) { double x = 1.5 * s[2] + 2.6 * s[3] + roadLevel * s[4]; L = 0.45 * exLp[0].run(s[0]) + x; R = 0.45 * exLp[1].run(s[1]) + x; wet = 0.10; }
             else {
-                double x = 1.2 * inLp.run(s[2]) + 1.2 * meLp.run(s[3]) + 0.10 * s[2] + 0.8 * s[4];
+                double x = 1.2 * inLp.run(s[2]) + 1.2 * meLp.run(s[3]) + 0.10 * s[2] + roadLevel * s[4];
                 L = wall[0].run(s[0]) * 0.85 + 0.05 * s[0] + x; R = wall[1].run(s[1]) * 0.85 + 0.05 * s[1] + x;
-                L += 0.9 * boom[0].run(L); R += 0.9 * boom[1].run(R); wet = 0.05;
+                wet = 0.05;
             }
-            // reflection off the ground, then a small diffuse space
-            ground[0].write(L); ground[1].write(R);
-            if (m == 0) { L += 0.30 * ground[0].read(173); R += 0.30 * ground[1].read(191); }
-            double f[4], sum = 0;
-            for (int i = 0; i < 4; ++i) { f[i] = fdLp[i].lp(fdn[i].read(fl[i])) * 0.80; sum += f[i]; }
-            for (int i = 0; i < 4; ++i) fdn[i].write((i & 1 ? R : L) * 0.5 + f[i] - 0.5 * sum);
-            L += wet * (f[0] + f[2] - f[3]) * 1.4; R += wet * (f[1] + f[3] - f[2]) * 1.4;
-            L = dcOut[0].hp(L); R = dcOut[1].hp(R);
+            scene.run(L, R, m, wet);
+            double wl = roadLevel * s[5], wr = wl;
+            airPath.run(wl, wr, m, wet);
 
             // A recorder's level control: idle stays audible, full throttle does not clip.
             const double pk = 0.5 * (L * L + R * R);
@@ -2152,6 +2208,12 @@ public:
             lift += ((start ? 1.41 : 1) - lift) * (start ? 0.004 : 0.00003);
             const double fade = (fade0 + (fade1 - fade0) * n / frames) * lift;
             L *= gain * vol * fade * 1.15; R *= gain * vol * fade * 1.15;
+            // Replace only the wind after level control, including its reflections.
+            if (stereoWind) {
+                double l, r; e.airflow(m, l, r);
+                L += (l - gain * wl) * vol * fade * 1.15;
+                R += (r - gain * wr) * vol * fade * 1.15;
+            }
             out[2 * n]     = static_cast<float>(limit(L));
             out[2 * n + 1] = static_cast<float>(limit(R));
         }
@@ -2159,12 +2221,9 @@ public:
 
 private:
     static constexpr int TAPS = 47;
-    double fir[TAPS]{}, hist[5][TAPS]{};
+    double fir[TAPS]{}, hist[6][TAPS]{};
     int pos = 0;
-    Delay fdn[4], ground[2];
-    double fl[4]{};
-    OnePole fdLp[4], dcOut[2];
-    Biquad boom[2], wall[2], exLp[2], inLp, meLp;
+    Biquad wall[2], exLp[2], inLp, meLp;
     double env = 0.0, gain = 0.3;
     double lift = 1;                             // louder while starting
     static double limit(double x) {                                           // clean to 0.6, then rounds off
