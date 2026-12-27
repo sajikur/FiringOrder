@@ -182,11 +182,14 @@ struct Pipe {
         g = gain; steep = steepness;
     }
     void arrive(double speed, double rasp = 1) {     // speed: relative speed of sound (hot gas is faster)
-        double d = D / speed;
         // Finite-amplitude waves: crests catch up with troughs and form shock fronts.
         double k = clampd(outF * 8.9e-6 * steep * rasp, -0.14, 0.14);
         shF += 0.25 * (k - shF);
-        outF = lossF.lp(fwd.read(std::max(1.0, d * (1 - shF)))) * g;
+        receive(speed, shF);
+    }
+    void receive(double speed, double shift) {
+        const double d = D / speed;
+        outF = lossF.lp(fwd.read(std::max(1.0, d * (1 - shift)))) * g;
         outB = lossB.lp(bwd.read(std::max(1.0, d))) * g;
     }
     void send(double inF, double inB) { fwd.write(inF); bwd.write(inB); }
@@ -412,6 +415,8 @@ public:
         left = g * ear(flow[0]); right = g * ear(flow[1]);
     }
 
+    double hissDelta[3]{};      // microphone correction: exhaust L/R and intake
+    double hissBlend = 0;
     double road = 0;             // tyres and wind, a fifth microphone signal written by step()
     double wind = 0;             // wind in road, used for the recorder's level detector
     bool   inCabin = false;      // set by the microphone: inside a car the hiss stays steady at any load
@@ -429,6 +434,7 @@ public:
         const double rasp = 1 - (1 - spec.topRasp) * smooth01((rpm() / spec.redline - 0.86) / 0.08);
         for (auto& h : headers) { h.pipe.arrive(gasSpeed, rasp); h.U = 0; }
         for (auto& b : banks) for (auto& p : b.pipes) p.arrive(gasSpeed, rasp);
+        if (shapeHiss()) advanceHiss(gasSpeed);
 
         double torque = 0, knock = 0, runnerFlow = 0;
         for (auto& c : cyls) {
@@ -463,6 +469,7 @@ public:
             const double dry = motor.kick && !boot.fired ? 0.008 : 1;          // no fire yet, only air
             puffing += (dry - puffing) * DT * (dry < puffing ? 1000 : 150);
             exL *= flow; exR *= flow; in *= flow;
+            for (int i = 0; i < 2; ++i) hissDelta[i] *= flow * (motor.kick ? puffing : 1);
             if (motor.kick) { exL *= puffing; exR *= puffing; in *= puffing; }
             const double shake = motor.kick ? 0 : spec.caseLevel * drive.caseSound(torque, pickup, grit);
             mech += shake; cranked += shake;
@@ -470,6 +477,7 @@ public:
         else breath += catchT > 0 && cranking() ? (1 - breath) * DT * 5 : -breath * DT * 60;      // huffing through the pipes before it fires
         road += (inCabin ? 0.5 : 1.8) * cranked;                        // the starter reaches you past the car, too
         exL *= 1 + 1.5 * breath; exR *= 1 + 1.5 * breath;
+        for (int i = 0; i < 2; ++i) hissDelta[i] *= 1 + 1.5 * breath;
         hush += ((overrun && !plain ? 0.3 : 1) - hush) * DT * (thrLP > 0.05 ? 30 : 2);       // an engine coasting with the gas shut is quiet
         exL *= hush * gEx * spec.exLevel; exR *= hush * gEx * spec.exLevel;
         in = in * gIn * spec.inLevel + blowerSound();
@@ -477,6 +485,8 @@ public:
         // Switched off and stopped: leftover pressure waves and the wind of a rolling car fade out.
         still = clampd(still + DT * (ignition || omega > 1 ? 10 : -1), 0, 1);
         exL *= still; exR *= still; in *= still; mech *= still; road *= still; wind *= still;
+        for (int i = 0; i < 2; ++i) hissDelta[i] *= -hush * gEx * spec.exLevel * still;
+        hissDelta[2] *= still;
     }
 
 private:
@@ -495,12 +505,24 @@ private:
         Pipe   runner;
     };
     struct Header { Pipe pipe; int bank = 0; double U = 0, Ulast = 0; };
+    struct Pulse {
+        OnePole fast, slow;
+        Pulse() { fast.set(1050); slow.set(27); }
+        double relative(double x, double floor, double peak) {
+            const double level = fast.lp(x);
+            return clampd(level / (slow.lp(level) + floor), 0, peak);
+        }
+    };
     struct Bank {
         std::vector<Pipe> pipes;
         std::vector<int>  heads;
         OnePole tip, n1, n2, air, skipHp, dull; Biquad skip;
         double flow = 0, fuel = 0, popEnv = 0, popTail = 0, popAmp = 0, popRise = 0, popTau = 0.002, panL = 0.7, panR = 0.7;
         double pj = 0, fIn = 0;
+        Pulse pulse;
+        Delay travel;
+        OnePole swirl;
+        double distance = 0, tipDelta = 0;
     };
 
     std::vector<Cylinder> cyls;
@@ -508,6 +530,17 @@ private:
     std::vector<Bank>     banks;
     Pipe duct;
     OnePole ductTip, inNoise;
+
+    // These pipes carry sound only. The original pressures still drive the cylinders.
+    std::vector<Header> hissHeaders;
+    std::vector<Bank> hissBanks;
+    Pipe quietDuct;
+    OnePole quietTip, hissLoss, hissTip;
+    Delay inletDelay;
+    Pulse inletPulse;
+    double suction = 0, hissDepth = 0;
+    bool shapeHiss() const { return !plain && !muteExtras; }
+
     Rng rng;
     Rng airRng{0xb5438f91u};
     struct Air { OnePole split, cut, roof, glass, high, edge1, edge2, sway; } flow[2];
@@ -632,6 +665,17 @@ private:
 
         duct.init(spec.ductLen, Athr * 1.7, cIn, rhoIn, 7000, 0.97, 0);
         ductTip.set(clampd(0.18 * cIn / std::sqrt(Athr * 1.7 / PI), 500, 6000));
+        if (!plain) {
+            quietDuct = duct; quietTip = ductTip;
+            inletDelay.init(duct.D * 2);
+            hissLoss = duct.lossF; hissTip = ductTip;
+            hissHeaders = headers; hissBanks = banks;
+            for (auto& b : banks) {
+                for (const auto& p : b.pipes) b.distance += p.D;
+                b.travel.init(b.distance * 1.5);
+                b.swirl.set(1600);
+            }
+        }
         exDull = inDull = lpCoef(1200); exBright = lpCoef(3200); inBright = lpCoef(3500);
 
         for (int i = 0; i < 3; ++i) res[i].bandpass(spec.block[i], i == 0 ? 2.2 : 3.0, SR);
@@ -989,6 +1033,24 @@ private:
         c.V = Vn;
     }
 
+    void advanceHiss(double speed) {
+        suction = 0;
+        hissDepth += (0.32 + 0.68 * smooth01(thr / 0.18) - hissDepth) * DT * 20;
+        const bool coast = want < 0.02 && rpm() > 1.45 * spec.idle;
+        const bool active = ignition && startT < 0 && starter <= 0 && catchT <= 0 && !coast && !overrun && coasting == 0;
+        hissBlend = clampd(hissBlend + DT * (active ? 15 : -200), 0, 1);
+
+        // The noise travels at the speed of the original pressure waves.
+        for (size_t i = 0; i < headers.size(); ++i) {
+            hissHeaders[i].pipe.receive(speed, headers[i].pipe.shF);
+            hissHeaders[i].U = 0;
+        }
+        for (size_t i = 0; i < banks.size(); ++i)
+            for (size_t j = 0; j < banks[i].pipes.size(); ++j)
+                hissBanks[i].pipes[j].receive(speed, banks[i].pipes[j].shF);
+    }
+
+
     void exhaustFlow(Cylinder& c, double A) {
         Header& h = headers[c.header];
         if (A <= 1e-9) { c.Ux = 0; return; }
@@ -996,7 +1058,12 @@ private:
         const double Pp = PATM + 2 * h.pipe.outB + h.pipe.Z * (h.Ulast - c.Ux);
         const double md = valveFlow(c.P, c.T, c.V, Pp, 850, h.pipe.Z, A, Up);
         moveMass(c, md, 850, 0);
+        const double dry = Up;
         Up *= (1 + 0.04 * rush * spec.exNoise * rng.bi());        // turbulent jet at the valve
+        if (shapeHiss()) {
+            const double burst = smooth01((c.P - Pp) / PATM);      // keep more of the first rush
+            hissHeaders[c.header].U += 0.32 * hissDepth * (1 - 0.36 * burst) * (Up - dry);
+        }
         c.Ux = Up; h.U += Up;
         exFlow += std::max(0.0, md) * DT * 6;
     }
@@ -1058,6 +1125,10 @@ private:
         }
     }
     void finishRunner(Cylinder& c, double Up, double& runnerFlow) {
+        if (shapeHiss()) {
+            const double draw = std::max(0.0, -Up);
+            suction += cyls.size() > 4 ? draw * draw * draw : draw;
+        }
         const double plen = pPlenum - PATM;
         const double inF = c.runner.outB + c.runner.Z * Up;
         const double inB = plen - c.runner.outF;
@@ -1107,6 +1178,7 @@ private:
         duct.arrive(1.0);
         // The duct's engine end is at the throttle, its far end is the open inlet.
         const double open = spec.diesel ? 1.0 : std::min(1.0, 0.0004 + idleAir + std::pow(thr, 1.7));
+        const double plenum = pPlenum;
         double Ud = 0;
         const double md = valveFlow(pPlenum, 320, Vpl, PATM + boost + 2 * duct.outB, 310, duct.Z, Athr * open, Ud);
         const double Pup = md >= 0 ? pPlenum : PATM + boost + 2 * duct.outB;
@@ -1121,6 +1193,25 @@ private:
         const double inside = muteExtras || plain ? 0 : ease * (1 - loose);          // levels are set with the plain hiss
         in = duct.outF + back + hiss * (1 - inside);
         duct.send(duct.outB + duct.Z * Ud + hiss * inside, back);
+        if (!shapeHiss()) return;
+
+        // Estimate the returning hiss with a second duct at the same plenum pressure.
+        quietDuct.arrive(1.0);
+        double quietFlow = 0;
+        valveFlow(plenum, 320, Vpl, PATM + boost + 2 * quietDuct.outB, 310, duct.Z, Athr * open, quietFlow);
+        const double reflected = -quietTip.lp(quietDuct.outF) * 0.96;
+        const double clean = quietDuct.outF + reflected;
+        quietDuct.send(quietDuct.outB + duct.Z * quietFlow, reflected);
+
+        // Give the same noise draw a gentle pulse from cylinder suction.
+        const double pulse = inletPulse.relative(suction, 1e-12, 2);
+        const double draw = std::max(0.0, -quietFlow) + 0.32 * std::max(0.0, quietFlow);
+        const double source = inNoise.z * draw * duct.Z * 0.05 * rush * spec.intakeHiss * pickupHiss();
+        const double wave = hissLoss.lp(inletDelay.read(duct.D)) * duct.g;
+        inletDelay.write(source * (1 + 0.16 * (pulse - 1)));
+        const double low = hissTip.lp(wave);
+        const double target = 0.33 * (in - clean) + 0.20 * (wave - low + 0.075 * low);
+        hissDelta[2] = hissDepth * (target - (in - clean)) * gIn * spec.inLevel;
     }
 
     // ---- exhaust system ----------------------------------------------------------------
@@ -1145,31 +1236,65 @@ private:
         const double bright = exDull + (exBright - exDull) * rush;
         // An open pipe end sends the lowest notes back in. The faster the gas, the more of them escape.
         const double held = (0.12 - 0.064 * ease) * (1 - load), burble = 1 + ease * (1 - load) * (1 - load);      // burble: the pulses stand out more at low load
-        for (auto& b : banks) {                                            // headers meet at the collector
+        propagate(headers, banks, exL, exR, held, burble, bright, load, false);
+        if (shapeHiss()) {
+            hissDelta[0] = hissDelta[1] = 0;
+            propagate(hissHeaders, hissBanks, hissDelta[0], hissDelta[1], held, burble, bright, load, true);
+        }
+    }
+
+    double tipNoise(Bank& b, const Pipe& p, double back, double bright, double load, double inside) {
+        const double flow = std::fabs(p.outF - back);
+        b.flow += (flow - b.flow) * DT * 6;
+        const double gust = 0.8 * spec.puffs * ease * (1 - load);
+        const double puff = 1 - gust + gust * std::min(flow / (b.flow + 1e-9), 4.0);   // at low load it hisses in puffs
+        b.n1.a = bright;
+        double nz = b.n1.lp(rng.bi()); nz -= b.n2.lp(nz);
+        nz *= flow * puff * 0.022 * rush * spec.exNoise * pickupHiss();
+        nz *= 1 - (1 - spec.idleHiss) * ease * (1 - load);
+        if (!shapeHiss()) return nz;
+
+        // Follow the bank pulse up to the point where the noise enters the last pipe.
+        double release = 0;
+        for (int h : b.heads) release += std::max(0.0, headers[h].pipe.outF);
+        b.travel.write(release);
+        const double delay = std::max(1.0, (b.distance - inside * p.D) / (0.86 + 0.18 * heat));
+        const double beat = b.pulse.relative(b.travel.read(delay), 1e-6, 2.1);
+        const double outward = smooth01(0.5 + 0.5 * (p.outF - back) / (b.flow + 1e-6));
+        const double jet = nz * (0.63 + 0.37 * outward) * (1 + 0.29 * (beat - 1));
+        const double target = 0.72 * jet + 0.28 * b.swirl.lp(jet);
+        b.tipDelta = hissDepth * (nz - 0.69 * target);
+        return nz;
+    }
+
+    // Run the same junctions and reflections for the exhaust and the noise to subtract.
+    void propagate(std::vector<Header>& heads, std::vector<Bank>& outlets, double& exL, double& exR,
+                   double held, double burble, double bright, double load, bool noiseOnly) {
+        for (auto& b : outlets) {                                            // headers meet at the collector
             Pipe& p0 = b.pipes[0];
             double num = p0.Y * p0.outB, den = p0.Y;
-            for (int h : b.heads) { num += headers[h].pipe.Y * headers[h].pipe.outF; den += headers[h].pipe.Y; }
-            b.pj = (2 * num + afterfire(b)) / den;
+            for (int h : b.heads) { num += heads[h].pipe.Y * heads[h].pipe.outF; den += heads[h].pipe.Y; }
+            b.pj = (2 * num + (noiseOnly ? 0 : afterfire(b))) / den;
         }
-        const size_t np = banks[0].pipes.size();
-        for (auto& b : banks) for (int h : b.heads) {
-            Header& H = headers[h];
+        const size_t np = outlets[0].pipes.size();
+        for (auto& b : outlets) for (int h : b.heads) {
+            Header& H = heads[h];
             H.pipe.send(H.pipe.outB + H.pipe.Z * H.U, b.pj - H.pipe.outF);
             H.Ulast = H.U;
         }
-        for (auto& b : banks) b.fIn = b.pj - b.pipes[0].outB;
+        for (auto& b : outlets) b.fIn = b.pj - b.pipes[0].outB;
 
         for (size_t k = 0; k < np; ++k) {
             if (k + 1 < np) {
                 double avg = 0;
-                for (auto& b : banks) {
+                for (auto& b : outlets) {
                     Pipe &p = b.pipes[k], &q = b.pipes[k + 1];
                     b.pj = 2 * (p.Y * p.outF + q.Y * q.outB) / (p.Y + q.Y);
                     avg += b.pj;
                 }
-                avg /= static_cast<double>(banks.size());
+                avg /= static_cast<double>(outlets.size());
                 const double mix = static_cast<int>(k) == spec.crossAfter ? spec.crossMix : 0;
-                for (auto& b : banks) {
+                for (auto& b : outlets) {
                     Pipe &p = b.pipes[k], &q = b.pipes[k + 1];
                     const double pj = b.pj + mix * (avg - b.pj);
                     const double nextIn = pj - q.outB;
@@ -1177,19 +1302,13 @@ private:
                     b.fIn = nextIn;
                 }
             } else {
-                for (auto& b : banks) {                                    // the tailpipe tip
+                for (size_t i = 0; i < outlets.size(); ++i) {             // the tailpipe tip
+                    Bank& b = outlets[i];
                     Pipe& p = b.pipes[k];
                     const double low = b.tip.lp(p.outF), back = -low * 0.88;
                     double rad = (p.outF - low) * burble + (0.12 - held) * spec.deep * low;
-                    const double flow = std::fabs(p.outF - back);
-                    b.flow += (flow - b.flow) * DT * 6;
-                    const double gust = 0.8 * spec.puffs * ease * (1 - load);
-                    const double puff = 1 - gust + gust * std::min(flow / (b.flow + 1e-9), 4.0);   // at low load it hisses in puffs
-                    b.n1.a = bright;
-                    double nz = b.n1.lp(rng.bi()); nz -= b.n2.lp(nz);
-                    nz *= flow * puff * 0.022 * rush * spec.exNoise * pickupHiss();
-                    nz *= 1 - (1 - spec.idleHiss) * ease * (1 - load);
                     const double inside = muteExtras || plain ? 0 : ease * (1 - loose);
+                    const double nz = noiseOnly ? banks[i].tipDelta : tipNoise(b, p, back, bright, load, inside);
                     rad += nz * (1 - inside); b.fIn += nz * inside / burble;      // hiss from inside the tailpipe takes on its sound
                     p.send(b.fIn, back);
                     rad = b.air.lp(rad);
@@ -2109,6 +2228,20 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.grip = 0.95; s.squeal = 0.7; s.pedalTime = 0.13;
     });
 
+    add("Challenge V8", "3.6 L flat-plane V8, straight pipes with an X-pipe", [](EngineSpec& s) {
+        s.reductionStart = true; s.startOpen = 1; s.startFlare = 0.9;
+        // 1-8-3-6-4-5-2-7, alternating banks every 90 degrees.
+        s.cyl = layout(even(8), {0, 1}, {0.56});
+        s.litres = 3.586; s.boreStroke = 85.0 / 79; s.compression = 11;
+        s.idle = 1050; s.redline = 8500; s.inertia = 0.12;
+        s.breath = 1.25; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602;
+        s.exhaust = {{0.84, 0.060, 13000, 0.99}, {0.46, 0.060, 13000, 0.99}};
+        s.crossAfter = 0; s.crossMix = 0.48; s.steep = 1.28; s.crackle = 0.65;
+        s.runnerLen = 0.22; s.inLevel = 0.38;
+        s.mass = 1170; s.vmax = 295; s.spread = 4.0; s.shiftTime = 0.15;
+        s.grip = 1.1; s.pedalTime = 0.13;
+    });
+
     return list;
 }
 
@@ -2144,7 +2277,7 @@ class Studio {
             L += wet * (f[0] + f[2] - f[3]) * 1.4; R += wet * (f[1] + f[3] - f[2]) * 1.4;
             L = dcOut[0].hp(L); R = dcOut[1].hp(R);
         }
-    } scene, airPath;
+    } scene, airPath, hissPath;
 
 public:
     std::atomic<int> mic{0};
@@ -2154,8 +2287,10 @@ public:
     Studio() {
         for (int c = 0; c < 2; ++c) {
             wall[c].lowpass(620, 0.6, RATE); exLp[c].lowpass(1500, 0.6, RATE);
+            hissWall[c] = wall[c]; hissEx[c] = exLp[c];
         }
         inLp.lowpass(1500, 0.6, RATE); meLp.lowpass(1400, 0.6, RATE);
+        hissIn = inLp;
         // half-band low-pass that takes the 96 kHz simulation down to 48 kHz
         double sum = 0;
         for (int i = 0; i < TAPS; ++i) {
@@ -2179,12 +2314,13 @@ public:
             for (int k = 0; k < 2; ++k) {
                 double a, b, c, d; e.step(a, b, c, d);
                 hist[0][pos] = a; hist[1][pos] = b; hist[2][pos] = c; hist[3][pos] = d; hist[4][pos] = e.road; hist[5][pos] = e.wind;
+                for (int i = 0; i < 3; ++i) hist[6 + i][pos] = e.hissDelta[i];
                 pos = (pos + 1) % TAPS;
             }
-            double s[6]{};
+            double s[9]{};
             for (int i = 0; i < TAPS; ++i) {
                 int j = pos + i; if (j >= TAPS) j -= TAPS;
-                for (int q = 0; q < 6; ++q) s[q] += fir[i] * hist[q][j];
+                for (int q = 0; q < 9; ++q) s[q] += fir[i] * hist[q][j];
             }
             double L, R, wet;
             if (m == 0)      { L = s[0] + 0.55 * s[2] + 0.8 * s[3]; R = s[1] + 0.55 * s[2] + 0.8 * s[3]; L += roadLevel * s[4]; R += roadLevel * s[4]; wet = 0.16; }
@@ -2214,6 +2350,16 @@ public:
                 L += (l - gain * wl) * vol * fade * 1.15;
                 R += (r - gain * wr) * vol * fade * 1.15;
             }
+            // Match the microphone and room without changing the recorder gain.
+            for (int i = 6; i < 8; ++i) {
+                if (m == 1) s[i] = 0.45 * hissEx[i - 6].run(s[i]);
+                if (m == 2) s[i] = 0.85 * hissWall[i - 6].run(s[i]) + 0.05 * s[i];
+            }
+            const double inlet = m == 0 ? 0.55 * s[8] : m == 1 ? 1.5 * s[8] : 1.2 * hissIn.run(s[8]) + 0.1 * s[8];
+            double dl = s[6] + inlet, dr = s[7] + inlet;
+            hissPath.run(dl, dr, m, wet);
+            const double amount = gain * vol * fade * 1.15 * smooth01(e.hissBlend);
+            L += dl * amount; R += dr * amount;
             out[2 * n]     = static_cast<float>(limit(L));
             out[2 * n + 1] = static_cast<float>(limit(R));
         }
@@ -2221,9 +2367,10 @@ public:
 
 private:
     static constexpr int TAPS = 47;
-    double fir[TAPS]{}, hist[6][TAPS]{};
+    double fir[TAPS]{}, hist[9][TAPS]{};
     int pos = 0;
     Biquad wall[2], exLp[2], inLp, meLp;
+    Biquad hissWall[2], hissEx[2], hissIn;
     double env = 0.0, gain = 0.3;
     double lift = 1;                             // louder while starting
     static double limit(double x) {                                           // clean to 0.6, then rounds off
@@ -2761,7 +2908,7 @@ static std::string gMeter(double g, int width) {
     const int mid = width / 2, n = static_cast<int>(std::lround(clampd(g / 1.6, -1, 1) * mid));
     std::string s;
     for (int i = 0; i < width; ++i) {
-        s += i >= mid && i < mid + n ? "\x1b[48;5;78m" : (i < mid && i >= mid + n ? "\x1b[48;5;214m" : "\x1b[48;5;236m");
+        s += i >= mid && i < mid + n ? "\x1b[48;5;75m" : (i < mid && i >= mid + n ? "\x1b[48;5;214m" : "\x1b[48;5;236m");
         s += i == mid ? "\u258F" : " ";
     }
     return s + "\x1b[0m";
@@ -2782,6 +2929,7 @@ static int runInteractive() {
     std::unique_ptr<Engine> incoming, outgoing;
     int cmdShift = 0; bool cmdIgnition = false, cmdCold = false, cmdAuto = false;
     Telemetry shown; std::vector<float> recorded; bool recording = false;
+    struct GPeaks { double braking = 0, acceleration = 0; } peaks;
     std::atomic<double> thrCmd{0}, brakeCmd{0}, clutchCmd{0}, cpu{0};
     std::atomic<bool> autoOn{false}, autoGear{false}, traction{true}, tooFast{false}, stallOpt{false};
 
@@ -2806,7 +2954,8 @@ static int runInteractive() {
         else { running->setStall(stallOpt); running->setThrottle(thrCmd); running->setBrake(brakeCmd); running->setClutch(clutchCmd); running->setAutomatic(autoGear); }
         running->setTraction(traction);
 
-        if (next) {                                       // fade the old engine out, the new one in
+        const bool changingEngine = next != nullptr;
+        if (changingEngine) {                             // fade the old engine out, the new one in
             studio.render(*running, out, frames, 1, 0);
             driver.reset();
             std::swap(running, next);
@@ -2821,6 +2970,9 @@ static int runInteractive() {
         cpu = cpu * 0.95 + 0.05 * used / (frames / static_cast<double>(RATE));
         std::lock_guard<std::mutex> l(mx);
         shown = running->telemetry();
+        if (changingEngine) peaks = {};
+        peaks.braking = std::min(peaks.braking, shown.g);
+        peaks.acceleration = std::max(peaks.acceleration, shown.g);
         if (recording) recorded.insert(recorded.end(), out, out + frames * 2);
     };
 
@@ -2903,8 +3055,8 @@ static int runInteractive() {
         clutchCmd = std::max(con.clutch ? 1.0 : 0.0, pad.clutch());
         if (tooFast.exchange(false)) say("Too fast for that gear: it would over-rev the engine");
 
-        Telemetry t; std::vector<float> rec; std::unique_ptr<Engine> dead; bool isRec;
-        { std::lock_guard<std::mutex> l(mx); t = shown; rec.swap(recorded); dead = std::move(outgoing); isRec = recording; }
+        Telemetry t; GPeaks peak; std::vector<float> rec; std::unique_ptr<Engine> dead; bool isRec;
+        { std::lock_guard<std::mutex> l(mx); t = shown; peak = peaks; rec.swap(recorded); dead = std::move(outgoing); isRec = recording; }
         dead.reset();
         if (t.limiter) limitUntil = T + 0.2;                      // the limiter cuts in bursts
         if (wav.active() && !rec.empty()) wav.write(rec.data(), rec.size());
@@ -2935,8 +3087,11 @@ static int runInteractive() {
         std::snprintf(line, sizeof line, "  \x1b[1m%6.0f\x1b[0m rpm  ", t.rpm);
         put(line + bar(t.rpm / scale, 54, 1 / 1.08 - 0.03) +
             (T < limitUntil ? " \x1b[1;38;5;196mLIMIT\x1b[0m" : shiftNow ? " \x1b[1;38;5;78m\u25B2 SHIFT\x1b[0m" : ""));
-        std::snprintf(line, sizeof line, "  %+6.2f g    ", std::fabs(t.g) < 0.005 ? 0.0 : t.g);
-        put(line + gMeter(t.g, 54));
+        auto displayG = [](double g) { return std::fabs(g) < 0.005 ? 0.0 : g; };
+        std::snprintf(line, sizeof line, "  %+6.2f g    ", displayG(t.g));
+        const std::string meter = line + gMeter(t.g, 46);
+        std::snprintf(line, sizeof line, "  peak %5.2f %+.2f", displayG(peak.braking), peak.acceleration);
+        put(meter + line);
         put("  gas   " + bar(t.throttle, 26) + "   brake " + bar(t.brake, 12) + "   clutch " + bar(1 - t.clutch, 8));
         std::string g = s.propeller ? "prop" : (t.gear == 0 ? "N" : std::to_string(t.gear));
         auto whole = [](double v) { return std::round(v) + 0.0; };   // never "-0"
