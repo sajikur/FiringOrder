@@ -74,6 +74,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -260,6 +261,7 @@ struct EngineSpec {
     double walls = 1.0;                          // heat lost to the cylinder walls
     double friction = 1.0;
     double burnVar = 0.03;                       // how much each combustion differs
+    double topVar = 1;                           // random strength and timing at high revs, 1 = same as at idle
     double burnDur = 52;
     bool   flap = false;                         // the sound comes from a loose flap, see flapSound()
 
@@ -270,13 +272,16 @@ struct EngineSpec {
     double steep = 1.0, topRasp = 1;             // exhaust rasp, share of it left near the redline
     double exNoise = 1.0, idleHiss = 1.0;        // turbulence hiss
     double intakeHiss = 1.0, turboHiss = 1.0;    // the same at the air inlet and in the compressor
+    double idleEdge = 0;                         // extra upper harmonics at idle
     double airHz = 11000;                        // distance to the listener dulls the exhaust
+    double stackSpacing = 0;                     // projected spacing of individual exhaust outlets, metres
     double deep = 1;                             // lowest notes at the tailpipe, less from a small one
     double puffs = 1;                            // at low load the hiss comes in puffs, 0 = steady
     double chatter = 0;                          // steady rattle of a bare engine and its chain
 
     double runnerLen = 0.32, plenum = 3.0;       // metres, litres
     double ductLen = 0.45;
+    double runnerLoss = 0;                       // speed pressure lost by air leaving a runner, 1 = all of it
 
     Blown  blown = Blown::None;
     double boostBar = 0, spool = 1.0, whistle = 1.0;
@@ -516,11 +521,12 @@ private:
     struct Bank {
         std::vector<Pipe> pipes;
         std::vector<int>  heads;
-        OnePole tip, n1, n2, air, skipHp, dull; Biquad skip;
+        OnePole tip, edge, n1, n2, air, skipHp, dull; Biquad skip;
         double flow = 0, fuel = 0, popEnv = 0, popTail = 0, popAmp = 0, popRise = 0, popTau = 0.002, panL = 0.7, panR = 0.7;
         double pj = 0, fIn = 0;
         Pulse pulse;
-        Delay travel;
+        Delay travel, path;
+        double flight = 0;
         OnePole swirl;
         double distance = 0, tipDelta = 0;
     };
@@ -657,8 +663,12 @@ private:
                                      cEx * 0.95, rhoEx, p.lossHz, p.gain, spec.steep);
             }
             const double rTip = spec.exhaust.back().dia / 2;
-            bk.tip.set(clampd(0.18 * cEx / rTip, 800, 9000)); bk.skipHp.set(750); bk.skip.bandpass(750, 1.5, SR);
+            bk.tip.set(clampd(0.18 * cEx / rTip, 800, 9000)); bk.edge.set(1400); bk.skipHp.set(750); bk.skip.bandpass(750, 1.5, SR);
             bk.n2.set(260); bk.air.set(spec.airHz);
+            if (spec.stackSpacing > 0) {
+                bk.flight = 1 + b * spec.stackSpacing * SR / 343;
+                bk.path.init(bk.flight);
+            }
             const double pan = nb == 1 ? 0 : (2.0 * b / (nb - 1) - 1) * 0.55;
             bk.panL = std::cos((pan + 1) * PI / 4); bk.panR = std::sin((pan + 1) * PI / 4);
         }
@@ -958,7 +968,8 @@ private:
         // Exhaust gas left in the cylinder slows and sometimes kills the burn -> lumpy idle.
         double dil = clampd((residual - 0.16) / 0.40, 0, 1);
         // Combustion is steadier at full load than at idle, but no two burns are alike.
-        const double steady = 1 - 0.65 * clampd(pPlenum / PATM, 0, 1), luck = clampd(rng.gauss(), -2.5, 2.5), least = plain ? 0 : 1 - loose;
+        const double steady = 1 - 0.65 * clampd(pPlenum / PATM, 0, 1), luck = clampd(rng.gauss(), -2.5, 2.5);
+        const double least = plain ? 0 : (1 - loose) * (1 - (1 - spec.topVar) * smooth01((n - 0.15) / 0.35));      // full at idle
         const double vary = spec.kind == Kind::Rotary ? 0 : 0.14 * least;              // more would stall the Rotary
         eff = 1 - 0.45 * dil + (std::max(vary, spec.burnVar * steady * 1.4) + 0.16 * dil + 0.10 * cold) * luck;
         bool cough = false;                                              // a cold misfire, too weak to pop
@@ -1131,7 +1142,12 @@ private:
         }
         const double plen = pPlenum - PATM;
         const double inF = c.runner.outB + c.runner.Z * Up;
-        const double inB = plen - c.runner.outF;
+        double inB = plen - c.runner.outF;
+        const double push = c.runner.outF - inB;
+        if (spec.runnerLoss > 0 && push > 0) {                            // stops the runners from ringing on
+            const double Z = c.runner.Z, k = 0.595 * spec.runnerLoss / (c.runner.S * c.runner.S);     // half the air density
+            inB = c.runner.outF - Z * (std::sqrt(Z * Z + 4 * k * push) - Z) / (2 * k);
+        }
         runnerFlow += (c.runner.outF - inB) * c.runner.Y;
         c.runner.send(inF, inB);
     }
@@ -1307,11 +1323,16 @@ private:
                     Pipe& p = b.pipes[k];
                     const double low = b.tip.lp(p.outF), back = -low * 0.88;
                     double rad = (p.outF - low) * burble + (0.12 - held) * spec.deep * low;
+                    if (spec.idleEdge > 0) {
+                        const double idle = ease * (1 - smooth01((rpm() / spec.idle - 1.2) / 1.8));
+                        rad += spec.idleEdge * idle * (0.22 * rad + b.edge.hp(rad));
+                    }
                     const double inside = muteExtras || plain ? 0 : ease * (1 - loose);
                     const double nz = noiseOnly ? banks[i].tipDelta : tipNoise(b, p, back, bright, load, inside);
                     rad += nz * (1 - inside); b.fIn += nz * inside / burble;      // hiss from inside the tailpipe takes on its sound
                     p.send(b.fIn, back);
                     rad = b.air.lp(rad);
+                    if (b.flight > 0) { b.path.write(rad); rad = b.path.read(b.flight); }
                     exL += rad * b.panL; exR += rad * b.panR;
                 }
             }
@@ -1822,6 +1843,184 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.grip = 0.80;
     });
 
+    add("Grand Tourer V12", "6.5 L, silky, six cylinders per side", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFast = 350; s.startFlare = 1.3; s.startBypass = 0.3;
+        s.cyl = layout(even(12), {0, 1}, {0.575, 0.580, 0.586, 0.572, 0.588, 0.581, 0.577, 0.585, 0.583, 0.574, 0.590, 0.579});
+        s.litres = 6.5; s.boreStroke = 1.2; s.compression = 12; s.idle = 850; s.redline = 8500; s.inertia = 0.24;
+        s.breath = 1.15; s.evo = 124; s.evc = 378; s.ivo = 344; s.ivc = 596;
+        s.headerDia = 0.042;
+        s.exhaust = {{1.1, 0.066, 10000, 0.98}, {0.40, 0.130, 4500, 0.94}, {0.55, 0.060, 10000, 0.98}};
+        s.crossAfter = 0; s.crossMix = 0.2; s.steep = 1.1; s.crackle = 0.4;
+        s.inLevel = 0.45; s.mass = 1600; s.vmax = 340; s.gears = 7; s.shiftTime = 0.10;
+        s.grip = 0.95; s.pedalTime = 0.17;
+    });
+
+    add("Grand Prix V10", "3.0 L race engine, 18,500 rpm", [](EngineSpec& s) {
+        s.reductionStart = true; s.startLoud = 4.8; s.caseLevel = 0.25;
+        s.cyl = layout(even(10), {0, 1}, {0.420, 0.421, 0.422, 0.419, 0.420, 0.422, 0.421, 0.419, 0.422, 0.420});
+        s.litres = 3.0; s.boreStroke = 2.3; s.compression = 13; s.rodRatio = 2.6; s.idle = 4200; s.redline = 18500; s.inertia = 0.036;
+        s.breath = 1.35; s.evo = 112; s.evc = 396; s.ivo = 324; s.ivc = 612; s.burnVar = 0.05; s.burnDur = 60; s.friction = 1.7;
+        s.headerDia = 0.050;
+        s.exhaust = {{0.22, 0.074, 18000, 0.99}, {0.18, 0.078, 18000, 0.99}};
+        s.steep = 1.4; s.exNoise = 0.8; s.crackle = 0.5; s.runnerLen = 0.13; s.plenum = 9; s.ductLen = 0.25;
+        s.inLevel = 0.40; s.mechLevel = 0.14; s.gearWhine = 0.9; s.mass = 620; s.vmax = 350; s.gears = 7; s.spread = 3.1; s.shiftTime = 0.045;
+        s.block = {{1400, 2900, 5200}};
+        s.grip = 1.60; s.pedalTime = 0.12;
+    });
+
+    add("Aventador SVJ V12", "6.5 L, Gintani-style exhaust, 8700 rpm", [](EngineSpec& s) {
+        s.reductionStart = true; s.startOpen = 1; s.startFast = 350; s.startFlare = 1.4;
+        s.startBypass = 0.55; s.startLoud = 1.7;
+        s.cyl = layout(even(12), {0, 1}, {0.40});
+        s.litres = 6.498; s.boreStroke = 95.0 / 76.4; s.compression = 11.8;
+        s.idle = 900; s.redline = 8700; s.inertia = 0.18;
+        s.breath = 1.5; s.ivo = 352; s.friction = 0.72; s.burnDur = 56;
+        s.headerDia = 0.045;
+        s.exhaust = {{0.66, 0.070, 14000, 0.99}, {0.24, 0.076, 14000, 0.99}};
+        s.crossAfter = 0; s.crossMix = 0.45; s.steep = 1.3; s.topRasp = 0.45;
+        s.deep = 1.3; s.bare = 0.65; s.crackle = 0.72;
+        s.runnerLen = 0.25; s.plenum = 6; s.inLevel = 0.38;
+        s.mass = 1525; s.vmax = 362; s.gears = 7; s.spread = 4.63; s.shiftTime = 0.08;
+        s.grip = 1.15; s.pedalTime = 0.10;
+    });
+
+    add("Yamaha R1", "998 cc crossplane four, 13,750 rpm", [](EngineSpec& s) {
+        s.reductionStart = true; s.caseLevel = 0.10; s.starterDecay = 20; s.startOpen = 1;
+        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
+        // 2009 YZF-R1, 1-3-2-4: 270, 180, 90, 180 degrees.
+        s.cyl = layout({0, 270, 450, 540}, {0}, {0.51, 0.42, 0.46, 0.54});
+        s.litres = 0.998; s.boreStroke = 78 / 52.2; s.compression = 12.7; s.rodRatio = 2;
+        s.idle = 1200; s.redline = 13750; s.inertia = 0.031;
+        s.breath = 1.3; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602; s.friction = 1.25; s.burnVar = 0.125; s.topVar = 1.3;
+        s.headerDia = 0.037;
+        s.exhaust = {{0.55, 0.051, 11000, 0.98}, {0.38, 0.106, 4600, 0.955}, {0.16, 0.052, 7700, 0.98}};
+        s.steep = 1.1; s.topRasp = 0.10; s.airHz = 7200; s.idleEdge = 4.1; s.deep = 0.14;
+        s.exNoise = 0.6; s.idleHiss = 0.03; s.intakeHiss = 0.5; s.crackle = 0.08; s.catalyst = 0.8; s.brakeCrackle = 0;
+        s.runnerLen = 0.17; s.plenum = 2.8; s.ductLen = 0.36; s.inLevel = 0.25; s.mechLevel = 0.13;
+        s.block = {{950, 2200, 3900}};
+        s.mass = 281; s.vmax = 313; s.spread = 2.6; s.shiftTime = 0.12; s.grip = 1; s.squeal = 0.7; s.pedalTime = 0.13;
+    });
+
+    add("4-Rotor Wankel", "2.6 L peripheral port, 9500 rpm Le Mans scream", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFlare = 0.5; s.coldTurns = 0.6; s.startLoud = 3.6;
+        s.kind = Kind::Rotary;
+        // Four rotors, 90 degrees apart; each rotor's three faces share one exhaust port.
+        static constexpr double hdrLen[4] = {0.58, 0.61, 0.60, 0.59};
+        for (int r = 0; r < 4; ++r) for (int f = 0; f < 3; ++f)
+            s.cyl.push_back({r * 90.0 + f * 360.0, 0, hdrLen[r], r});
+        std::sort(s.cyl.begin(), s.cyl.end(), [](const CylSpec& a, const CylSpec& b) { return a.header < b.header; });
+        s.litres = 2.6; s.compression = 10.0; s.idle = 1400; s.redline = 9500; s.inertia = 0.14; s.breath = 1.25;
+        s.evo = 110; s.evc = 382; s.ivo = 336; s.ivc = 594; s.burnVar = 0.05; s.burnDur = 58;
+        s.headerDia = 0.048;
+        s.exhaust = {{1.5, 0.075, 13000, 0.99}, {0.25, 0.105, 8000, 0.97}, {0.25, 0.075, 13000, 0.99}};
+        s.steep = 1.35; s.crackle = 0.85; s.exNoise = 1.3;
+        s.runnerLen = 0.24; s.plenum = 4.0; s.ductLen = 0.35;
+        s.inLevel = 0.55; s.mechLevel = 0.10; s.gearWhine = 0.25;
+        s.mass = 850; s.vmax = 340; s.gears = 5; s.spread = 3.6; s.shiftTime = 0.09;
+        s.grip = 1.35; s.pedalTime = 0.12;
+    });
+
+    add("Fighter-plane V12", "27 L supercharged, twelve open stub exhausts", [](EngineSpec& s) {
+        // Every cylinder exhales through its own short stack: twelve separate "banks".
+        s.cyl = layout(even(12), {0, 11, 4, 7, 2, 9, 5, 6, 1, 10, 3, 8},
+                       {0.22, 0.14, 0.19, 0.12, 0.17, 0.24, 0.15, 0.21, 0.13, 0.23, 0.16, 0.20});
+        s.litres = 27; s.boreStroke = 0.9; s.compression = 6.0; s.idle = 600; s.redline = 3000; s.inertia = 8;
+        s.evo = 109; s.evc = 388; s.ivo = 333; s.ivc = 598; s.burnVar = 0.70; s.burnDur = 58;
+        s.headerDia = 0.062;
+        s.exhaust = {{0.14, 0.078, 11000, 0.95}};
+        s.steep = 1.65; s.crackle = 0.15; s.exNoise = 0.1; s.airHz = 3800; s.deep = 0.25;
+        s.stackSpacing = 0.09; s.intakeHiss = 0.25; s.plenum = 14; s.runnerLen = 0.4;
+        s.blown = Blown::Roots; s.boostBar = 0.6; s.whistle = 0;
+        s.inLevel = 0.09; s.mechLevel = 0.045; s.propeller = true; s.propGear = 0.477; s.propBlades = 4; s.propLevel = 0.5;
+        s.block = {{600, 1300, 2600}};
+        s.pedalTime = 0.8;
+    });
+
+    add("Challenge V8", "3.6 L flat-plane V8, straight pipes with an X-pipe", [](EngineSpec& s) {
+        s.reductionStart = true; s.startOpen = 1; s.startFlare = 0.9;
+        // 1-8-3-6-4-5-2-7, alternating banks every 90 degrees.
+        s.cyl = layout(even(8), {0, 1}, {0.56});
+        s.litres = 3.586; s.boreStroke = 85.0 / 79; s.compression = 11;
+        s.idle = 1050; s.redline = 8500; s.inertia = 0.12;
+        s.breath = 1.25; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602;
+        s.exhaust = {{0.84, 0.060, 13000, 0.99}, {0.46, 0.060, 13000, 0.99}};
+        s.crossAfter = 0; s.crossMix = 0.48; s.steep = 1.28; s.crackle = 0.65;
+        s.runnerLen = 0.22; s.inLevel = 0.38;
+        s.mass = 1170; s.vmax = 295; s.spread = 4.0; s.shiftTime = 0.15;
+        s.grip = 1.1; s.pedalTime = 0.13;
+    });
+
+    add("Nissan 350Z", "3.5 L VQ35HR V6, dual exhaust, pops on lift-off", [](EngineSpec& s) {
+        s.reductionStart = true; s.startOpen = 1; s.startFlare = 0.9; s.caseLevel = 0.25;
+        s.cyl = layout(even(6), {0, 1}, {0.55});
+        s.litres = 3.498; s.boreStroke = 95.5 / 81.4; s.compression = 10.6;
+        s.idle = 750; s.redline = 7500; s.inertia = 0.38;
+        s.breath = 1.15; s.evo = 122; s.evc = 380; s.ivo = 342; s.ivc = 598;
+        s.headerDia = 0.044;
+        s.exhaust = {{1.10, 0.064, 12000, 0.98}, {1.12, 0.076, 11000, 0.98}, {0.23, 0.110, 9500, 0.97}};
+        s.crossAfter = 0; s.crossMix = 0.47; s.steep = 1.24; s.deep = 0.75; s.crackle = 1;
+        s.runnerLen = 0.26; s.inLevel = 0.38;
+        s.mass = 1520; s.vmax = 250; s.shiftTime = 0.20; s.grip = 0.8;
+    });
+
+    add("Turbo Straight-six", "3.0 L big single turbo, blow-off valve", [](EngineSpec& s) {
+        s.cyl = layout(even(6), {0}, {0.45, 0.42, 0.50, 0.44, 0.52, 0.47});
+        s.reductionStart = true; s.coldTurns = 2; s.startFast = 0; s.startFlare = 0.40; s.startLoud = 3.2;
+        s.litres = 3.0; s.boreStroke = 1.0; s.compression = 8.8; s.idle = 820; s.redline = 7800; s.inertia = 0.2;
+        s.headerDia = 0.044;
+        s.exhaust = {{0.18, 0.055, 3500, 0.82}, {1.8, 0.089, 7000, 0.97}, {0.45, 0.170, 3000, 0.94}, {0.55, 0.089, 8000, 0.97}};
+        s.steep = 1.0; s.crackle = 0.7; s.exNoise = 1.2;
+        s.blown = Blown::Turbo; s.boostBar = 1.4; s.spool = 1.35; s.bov = Valve::BlowOff; s.whistle = 1.2;
+        s.inLevel = 0.40; s.mass = 1550; s.vmax = 300; s.gears = 6;
+        s.grip = 0.85;
+    });
+
+    add("Cosworth GMA V12", "4.0 L, 12,100 rpm, the Gordon Murray T.50", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFast = 350; s.startFlare = 1.2; s.startBypass = 0.15; s.startLoud = 3.2;
+        // Real bore, stroke and compression. Valve timing and pipes are tuned to pull all the way to the limiter.
+        s.cyl = layout(even(12), {0, 1}, {0.433, 0.436, 0.439, 0.431, 0.435, 0.438, 0.432, 0.437, 0.434, 0.440, 0.433, 0.436});
+        s.litres = 3.994; s.boreStroke = 1.277; s.compression = 14; s.idle = 1050; s.redline = 12100; s.inertia = 0.105;
+        s.breath = 1.55; s.evo = 127; s.evc = 374; s.ivo = 356; s.ivc = 590; s.friction = 0.65; s.burnDur = 56; s.burnVar = 0.02;
+        s.headerDia = 0.045;
+        s.exhaust = {{0.39, 0.068, 13000, 0.98}, {0.30, 0.110, 6500, 0.96}, {0.35, 0.060, 13000, 0.98}};
+        s.steep = 1.12; s.catalyst = 1;
+        s.runnerLen = 0.26; s.plenum = 7; s.ductLen = 0.45; s.inLevel = 0.55; s.mechLevel = 0.16; s.gearWhine = 0.25;
+        s.block = {{1100, 2400, 4400}};
+        s.mass = 997; s.vmax = 364; s.gears = 6; s.spread = 3.9; s.shiftTime = 0.16;
+        s.grip = 1.10; s.pedalTime = 0.10;
+    });
+
+    add("Aprilia RSV4", "999 cc, 65 degree V4, 14,200 rpm", [](EngineSpec& s) {
+        s.reductionStart = true; s.caseLevel = 0.10; s.starterDecay = 20; s.startOpen = 1;
+        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
+        // 2017 RR/RF, 1-3-2-4: rear pair, then front pair.
+        s.cyl = layout({0, 180, 425, 605}, {0, 0, 1, 1}, {0.32, 0.37, 0.53, 0.46});
+        s.litres = 0.999; s.boreStroke = 78 / 52.26; s.compression = 13.5; s.rodRatio = 2;
+        s.idle = 1500; s.redline = 14200; s.inertia = 0.024;
+        s.breath = 1.35; s.evo = 116; s.evc = 388; s.ivo = 332; s.ivc = 608; s.friction = 1.3; s.burnVar = 0.105; s.topVar = 1.3;
+        s.headerDia = 0.038;
+        s.exhaust = {{0.42, 0.052, 13000, 0.98}, {0.48, 0.107, 6900, 0.955}, {0.105, 0.054, 13000, 0.99}};
+        s.crossAfter = 0; s.crossMix = 0.62; s.steep = 1.0; s.topRasp = 0.08; s.airHz = 8800; s.idleEdge = 4.3; s.deep = 0.24;
+        s.exNoise = 0.6; s.idleHiss = 0.03; s.intakeHiss = 0.5; s.crackle = 0.14; s.catalyst = 0.7; s.brakeCrackle = 0;
+        s.runnerLen = 0.14; s.plenum = 2.4; s.ductLen = 0.28; s.inLevel = 0.32; s.mechLevel = 0.14;
+        s.block = {{1100, 2600, 4600}};
+        s.mass = 279; s.vmax = 326; s.spread = 2.6; s.shiftTime = 0.055; s.grip = 1; s.squeal = 0.7; s.pedalTime = 0.13;
+    });
+
+    add("Rally Five-cylinder", "2.2 L turbo, offbeat warble, flutter, bangs", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFlare = 0.6; s.startOpen = 1;
+        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.65;
+        s.cyl = layout(even(5), {0}, {0.40, 0.52, 0.46, 0.58, 0.43});
+        s.litres = 2.2; s.boreStroke = 0.94; s.compression = 8.0; s.idle = 1050; s.redline = 8000; s.inertia = 0.11;
+        s.evo = 116; s.evc = 386; s.ivo = 334; s.ivc = 600; s.burnVar = 0.07;
+        s.headerDia = 0.044;
+        s.exhaust = {{0.16, 0.055, 5000, 0.86}, {1.7, 0.080, 10000, 0.98}, {0.5, 0.076, 10000, 0.98}};
+        s.steep = 1.25; s.crackle = 1.0; s.exNoise = 1.2;
+        s.blown = Blown::Turbo; s.boostBar = 1.5; s.spool = 1.2; s.bov = Valve::Flutter; s.whistle = 1.2;
+        s.inLevel = 0.45; s.gearWhine = 0.7; s.mass = 1150; s.vmax = 220; s.gears = 6; s.spread = 3.6; s.shiftTime = 0.12;
+        s.grip = 0.95; s.squeal = 0.2; s.pedalTime = 0.14;
+    });
+
     add("Supercharged V8", "6.6 L drag car, open headers, Roots blower", [](EngineSpec& s) {
         s.reductionStart = true; s.startFlare = 1.0;
         s.cyl = layout(even(8), {0, 1, 1, 0, 1, 0, 0, 1}, {0.75, 0.80, 0.70, 0.85, 0.78, 0.72, 0.88, 0.76});
@@ -1833,6 +2032,18 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.blown = Blown::Roots; s.boostBar = 0.8; s.inLevel = 0.5; s.whistle = 1.3;
         s.mass = 1450; s.vmax = 300; s.gears = 4; s.spread = 2.9; s.shiftTime = 0.16;
         s.grip = 1.30;                             // drag slicks
+    });
+
+    add("Fart Engine", "100 cc natural gas single, one loose valve, no muffler", [](EngineSpec& s) {
+        s.kind = Kind::TwoStroke;
+        s.cyl = layout({0}, {0}, {0.05});
+        s.litres = 0.10; s.compression = 7; s.idle = 1500; s.redline = 8000; s.inertia = 0.006; s.friction = 1.5;
+        s.breath = 1.6; s.evo = 86; s.ivo = 116; s.burnVar = 0.25; s.burnDur = 60; s.flap = true;
+        s.headerDia = 0.040;
+        s.exhaust = {{0.10, 0.034, 2600, 0.90}, {0.05, 0.045, 2600, 0.90}};
+        s.crackle = 0.4;
+        s.runnerLen = 0.12; s.plenum = 0.6; s.ductLen = 0.25; s.inLevel = 0; s.mechLevel = 0;
+        s.mass = 80; s.vmax = 40; s.gears = 3; s.spread = 3.4; s.shiftTime = 0.15; s.grip = 0.70; s.squeal = 0; s.pedalTime = 0.10;
     });
 
     add("Flat-plane V8", "4.5 L exotic, 9000 rpm scream", [](EngineSpec& s) {
@@ -1859,31 +2070,6 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.grip = 1.15; s.pedalTime = 0.16;           // all-wheel drive
     });
 
-    add("Grand Tourer V12", "6.5 L, silky, six cylinders per side", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFast = 350; s.startFlare = 1.3; s.startBypass = 0.3;
-        s.cyl = layout(even(12), {0, 1}, {0.575, 0.580, 0.586, 0.572, 0.588, 0.581, 0.577, 0.585, 0.583, 0.574, 0.590, 0.579});
-        s.litres = 6.5; s.boreStroke = 1.2; s.compression = 12; s.idle = 850; s.redline = 8500; s.inertia = 0.24;
-        s.breath = 1.15; s.evo = 124; s.evc = 378; s.ivo = 344; s.ivc = 596;
-        s.headerDia = 0.042;
-        s.exhaust = {{1.1, 0.066, 10000, 0.98}, {0.40, 0.130, 4500, 0.94}, {0.55, 0.060, 10000, 0.98}};
-        s.crossAfter = 0; s.crossMix = 0.2; s.steep = 1.1; s.crackle = 0.4;
-        s.inLevel = 0.45; s.mass = 1600; s.vmax = 340; s.gears = 7; s.shiftTime = 0.10;
-        s.grip = 0.95; s.pedalTime = 0.17;
-    });
-
-    add("Grand Prix V10", "3.0 L race engine, 18,500 rpm", [](EngineSpec& s) {
-        s.reductionStart = true; s.startLoud = 4.8; s.caseLevel = 0.25;
-        s.cyl = layout(even(10), {0, 1}, {0.420, 0.421, 0.422, 0.419, 0.420, 0.422, 0.421, 0.419, 0.422, 0.420});
-        s.litres = 3.0; s.boreStroke = 2.3; s.compression = 13; s.rodRatio = 2.6; s.idle = 4200; s.redline = 18500; s.inertia = 0.036;
-        s.breath = 1.35; s.evo = 112; s.evc = 396; s.ivo = 324; s.ivc = 612; s.burnVar = 0.05; s.burnDur = 60; s.friction = 1.7;
-        s.headerDia = 0.050;
-        s.exhaust = {{0.22, 0.074, 18000, 0.99}, {0.18, 0.078, 18000, 0.99}};
-        s.steep = 1.4; s.exNoise = 0.8; s.crackle = 0.5; s.runnerLen = 0.13; s.plenum = 9; s.ductLen = 0.25;
-        s.inLevel = 0.40; s.mechLevel = 0.14; s.gearWhine = 0.9; s.mass = 620; s.vmax = 350; s.gears = 7; s.spread = 3.1; s.shiftTime = 0.045;
-        s.block = {{1400, 2900, 5200}};
-        s.grip = 1.60; s.pedalTime = 0.12;
-    });
-
     add("Air-cooled Flat-six", "3.6 L sports car, raspy, fan and valve clatter", [](EngineSpec& s) {
         s.reductionStart = true; s.startFlare = 0.9; s.startOpen = 1; s.startBypass = 0.3; s.startLoud = 3;
         s.cyl = layout(even(6), {0, 1}, {0.40, 0.44, 0.52, 0.42, 0.47, 0.50});
@@ -1895,32 +2081,6 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.inLevel = 0.45; s.mechLevel = 0.30; s.mass = 1370; s.vmax = 300; s.gears = 6; s.shiftTime = 0.18;
         s.block = {{1100, 2400, 4300}};
         s.grip = 1.00;                             // engine over the driven wheels
-    });
-
-    add("Turbo Straight-six", "3.0 L big single turbo, blow-off valve", [](EngineSpec& s) {
-        s.cyl = layout(even(6), {0}, {0.45, 0.42, 0.50, 0.44, 0.52, 0.47});
-        s.reductionStart = true; s.coldTurns = 2; s.startFast = 0; s.startFlare = 0.40; s.startLoud = 3.2;
-        s.litres = 3.0; s.boreStroke = 1.0; s.compression = 8.8; s.idle = 820; s.redline = 7800; s.inertia = 0.2;
-        s.headerDia = 0.044;
-        s.exhaust = {{0.18, 0.055, 3500, 0.82}, {1.8, 0.089, 7000, 0.97}, {0.45, 0.170, 3000, 0.94}, {0.55, 0.089, 8000, 0.97}};
-        s.steep = 1.0; s.crackle = 0.7; s.exNoise = 1.2;
-        s.blown = Blown::Turbo; s.boostBar = 1.4; s.spool = 1.35; s.bov = Valve::BlowOff; s.whistle = 1.2;
-        s.inLevel = 0.40; s.mass = 1550; s.vmax = 300; s.gears = 6;
-        s.grip = 0.85;
-    });
-
-    add("Rally Five-cylinder", "2.2 L turbo, offbeat warble, flutter, bangs", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFlare = 0.6; s.startOpen = 1;
-        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.65;
-        s.cyl = layout(even(5), {0}, {0.40, 0.52, 0.46, 0.58, 0.43});
-        s.litres = 2.2; s.boreStroke = 0.94; s.compression = 8.0; s.idle = 1050; s.redline = 8000; s.inertia = 0.11;
-        s.evo = 116; s.evc = 386; s.ivo = 334; s.ivc = 600; s.burnVar = 0.07;
-        s.headerDia = 0.044;
-        s.exhaust = {{0.16, 0.055, 5000, 0.86}, {1.7, 0.080, 10000, 0.98}, {0.5, 0.076, 10000, 0.98}};
-        s.steep = 1.25; s.crackle = 1.0; s.exNoise = 1.2;
-        s.blown = Blown::Turbo; s.boostBar = 1.5; s.spool = 1.2; s.bov = Valve::Flutter; s.whistle = 1.2;
-        s.inLevel = 0.45; s.gearWhine = 0.7; s.mass = 1150; s.vmax = 220; s.gears = 6; s.spread = 3.6; s.shiftTime = 0.12;
-        s.grip = 0.95; s.squeal = 0.2; s.pedalTime = 0.14;
     });
 
     add("Hot Hatch Four", "2.0 L naturally aspirated, 8400 rpm", [](EngineSpec& s) {
@@ -1964,19 +2124,83 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.grip = 0.85; s.pedalTime = 0.16;
     });
 
-    add("Cruiser V-twin", "1.8 L, 45 degree, uneven potato-potato beat", [](EngineSpec& s) {
-        s.reductionStart = true; s.startClatter = 1; s.startLoud = 2; s.coldTurns = 2.3;
-        s.caseLevel = 0.04; s.startOpen = 1; s.starterDecay = 20; s.starterGear = 0.06;
-        // A shared crankpin gives firing gaps of 315 and 405 degrees.
-        s.cyl = layout({0, 315}, {0, 0}, {0.37, 0.51});
-        s.litres = 1.8; s.boreStroke = 0.9; s.compression = 9.6; s.idle = 780; s.redline = 5600; s.inertia = 0.18;
-        s.evo = 116; s.evc = 388; s.ivo = 332; s.ivc = 604; s.burnVar = 0.09;
-        s.headerDia = 0.046;
-        s.exhaust = {{0.30, 0.060, 12000, 0.98}, {0.26, 0.070, 8300, 0.98}, {0.065, 0.0545, 12000, 0.99}};
-        s.steep = 1.4; s.exNoise = 0.9; s.airHz = 8900; s.puffs = 0.6; s.crackle = 0.25; s.inLevel = 0.35; s.mechLevel = 0.08; s.chatter = 0.015;
-        s.runnerLen = 0.16; s.plenum = 0.7; s.mass = 400; s.vmax = 185; s.gears = 6; s.spread = 3.3;
-        s.block = {{700, 1500, 3100}};
-        s.grip = 0.85; s.squeal = 0.7;
+    add("2.0 TSI EA888", "2.0 L turbo hot hatch, quick spool, dual-clutch", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFlare = 0.4; s.startOpen = 1;
+        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 0.65;
+        // Fires 1-3-4-2. The manifold is cast into the head: 1+4 and 2+3 each share a port to the turbo.
+        s.cyl = {{0, 0, 0.16, 0}, {180, 0, 0.12, 1}, {360, 0, 0.16, 0}, {540, 0, 0.12, 1}};
+        s.litres = 2.0; s.boreStroke = 0.89; s.compression = 9.6; s.idle = 800; s.redline = 6800; s.inertia = 0.14;
+        s.breath = 0.80; s.headerDia = 0.040;
+        s.exhaust = {{0.15, 0.050, 3200, 0.85}, {1.9, 0.070, 6500, 0.97}, {0.45, 0.160, 2700, 0.94}, {0.50, 0.066, 7000, 0.97}};
+        s.steep = 0.95; s.crackle = 0.5;
+        s.blown = Blown::Turbo; s.boostBar = 0.9; s.spool = 0.65; s.bov = Valve::BlowOff; s.whistle = 1.1;
+        s.inLevel = 0.40; s.mechLevel = 0.22;
+        s.mass = 1450; s.vmax = 285; s.gears = 6; s.spread = 5.0; s.shiftTime = 0.08;    // tall top gear: tops out near 250 km/h
+        s.grip = 0.65;                             // front-wheel drive
+    });
+
+        add("VQ35 Trumpet V6", "3.5 L V6, test pipes, Y-pipe, straight-piped", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFlare = 1.2; s.startOpen = 1; s.startLoud = 3; s.caseLevel = 0.25;
+        // 60-degree V6, even-firing alternating banks; slightly uneven cast manifold runners
+        s.cyl = layout(even(6), {0, 1}, {0.52, 0.56, 0.60, 0.54, 0.58, 0.62});
+        s.litres = 3.5; s.boreStroke = 1.17; s.compression = 10.3; s.idle = 750; s.redline = 7100; s.inertia = 0.16;
+        s.evo = 120; s.evc = 382; s.ivo = 340; s.ivc = 598; s.burnVar = 0.055;
+        s.headerDia = 0.044;
+        // Test pipes -> long unresonated single midpipe -> hollow megaphone tip
+        s.exhaust = {{0.85, 0.060, 11000, 0.985}, {1.65, 0.076, 12000, 0.99}, {0.35, 0.105, 11000, 0.985}};
+        s.crossAfter = 0; s.crossMix = 0.85;       // Y-pipe merge gives it the signature brassy honk
+        s.steep = 1.45; s.exNoise = 1.3; s.crackle = 0.85;
+        s.inLevel = 0.45;
+        s.mass = 1520; s.vmax = 250; s.gears = 6; s.shiftTime = 0.20;
+        s.grip = 0.72;                             // RWD, rear tires already cooked
+    });
+
+    add("2 AM Fart Can Civic", "1.6 L SOHC, cat-delete, eBay 4-inch coffee can", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFlare = 0.8; s.startOpen = 0.8;
+        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.7;
+        // Classic 1.6 L undersquare economy four with a cheap uneven manifold
+        s.cyl = layout(even(4), {0}, {0.45, 0.52, 0.48, 0.55});
+        s.litres = 1.6; s.boreStroke = 0.83; s.compression = 9.6; s.idle = 760; s.redline = 7200; s.inertia = 0.085;
+        s.evo = 122; s.evc = 380; s.ivo = 342; s.ivc = 598; s.burnVar = 0.06;
+        s.headerDia = 0.038;
+        // Long straight midpipe (no resonator) -> hollow tin-can muffler -> 4-inch megaphone tip
+        s.exhaust = {{2.2, 0.058, 12000, 0.985}, {0.42, 0.135, 9500, 0.98}, {0.18, 0.102, 14000, 0.99}};
+        s.steep = 1.45; s.exNoise = 1.35; s.crackle = 0.75;
+        s.inLevel = 0.55;                          // AutoZone cone filter sucking hot engine-bay air
+        s.mass = 1080; s.vmax = 195; s.gears = 5; s.spread = 3.5; s.shiftTime = 0.25;
+        s.grip = 0.60;                             // FWD on bald all-seasons
+    });
+
+    add("VW Type 1 Flat-four", "1.6 L air-cooled bus engine, putters and clatters", [](EngineSpec& s) {
+        s.reductionStart = true; s.startFast = 250; s.startOpen = 1;
+        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.1;
+        // Fires 1-4-3-2. The front cylinders (1, 3) reach the muffler through the heat exchangers, the rear ones directly.
+        s.cyl = layout(even(4), {0}, {0.85, 0.25, 0.88, 0.23});
+        s.litres = 1.584; s.boreStroke = 1.24; s.compression = 7.5; s.rodRatio = 1.99; s.idle = 850; s.redline = 4800; s.inertia = 0.13;
+        s.breath = 0.70; s.evo = 135.5; s.evc = 364; s.ivo = 352.5; s.ivc = 577; s.burnDur = 62;
+        s.burnVar = 0.25;                          // one small carburettor feeds all four through long pipes
+        s.friction = 1.8;                          // includes the cooling fan
+        s.headerDia = 0.034;
+        s.exhaust = {{0.50, 0.130, 2600, 0.93}, {0.22, 0.040, 8000, 0.97}};    // straight into the muffler, one tailpipe
+        s.steep = 0.9; s.crackle = 0.12; s.runnerLen = 0.28; s.plenum = 0.6; s.ductLen = 0.25;
+        s.inLevel = 0.30; s.mechLevel = 0.32; s.gearWhine = 0.3; s.plain = true;
+        s.mass = 1350; s.vmax = 132; s.gears = 4; s.spread = 4.63; s.shiftTime = 0.40;    // tops out near 100 km/h
+        s.block = {{950, 2100, 3900}};
+        s.grip = 0.65;
+    });
+
+    add("1.9 TDI", "1.9 L pump-injector diesel, clatter and early boost", [](EngineSpec& s) {
+        s.diesel = true;
+        s.cyl = layout(even(4), {0}, {0.24, 0.20, 0.21, 0.25});    // fires 1-3-4-2 into a short log manifold
+        s.litres = 1.9; s.boreStroke = 0.83; s.compression = 19; s.idle = 900; s.redline = 4700; s.inertia = 0.15;
+        s.breath = 0.85; s.evo = 128; s.evc = 372; s.ivo = 348; s.ivc = 578; s.burnVar = 0.05;
+        s.headerDia = 0.036;
+        s.exhaust = {{0.15, 0.045, 2800, 0.84}, {1.9, 0.055, 5500, 0.97}, {0.50, 0.160, 2400, 0.93}, {0.60, 0.054, 6000, 0.97}};
+        s.steep = 0.8; s.blown = Blown::Turbo; s.boostBar = 1.2; s.spool = 0.75; s.whistle = 1.4;
+        s.inLevel = 0.32; s.mechLevel = 0.50; s.plain = true; s.pumpInjector = true;
+        s.mass = 1350; s.vmax = 255; s.gears = 6; s.spread = 5.6; s.shiftTime = 0.25;    // long gears: tops out near 200 km/h
+        s.block = {{800, 1750, 3300}};
+        s.grip = 0.65;                             // front-wheel drive
     });
 
     add("Superbike Four", "1.0 L, 14,000 rpm, race can", [](EngineSpec& s) {
@@ -1992,6 +2216,74 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.inLevel = 0.45; s.mechLevel = 0.18; s.chatter = 0.03; s.mass = 270; s.vmax = 299; s.gears = 6; s.spread = 2.6; s.shiftTime = 0.055;
         s.block = {{1300, 2700, 4800}};
         s.grip = 1.00; s.squeal = 0.7; s.pedalTime = 0.13;
+    });
+
+    add("Street Triple", "765 cc inline three, growl low down, howl up top", [](EngineSpec& s) {
+        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1;
+        s.starterGear = 0.20; s.startLoud = 1.15; s.startHiss = 0.20; s.fadeCrank = true;
+        // Fires every 240 degrees: 1.5 pulses per turn, between a twin's thump and a four's scream.
+        s.cyl = layout(even(3), {0}, {0.360, 0.350, 0.365});
+        s.litres = 0.765; s.boreStroke = 1.46; s.compression = 13.2; s.rodRatio = 1.9; s.idle = 1250; s.redline = 12600; s.inertia = 0.021;
+        s.breath = 1.25; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602; s.friction = 1.3; s.burnVar = 0.04; s.topVar = 0.5;
+        s.headerDia = 0.038;
+        s.exhaust = {{0.42, 0.050, 12000, 0.98}, {0.40, 0.105, 8000, 0.955}, {0.11, 0.050, 12000, 0.99}};
+        s.steep = 1.2; s.airHz = 8200; s.idleHiss = 0.55; s.deep = 0.1; s.crackle = 0.5; s.runnerLen = 0.20; s.runnerLoss = 1; s.plenum = 1.8; s.ductLen = 0.3;
+        s.inLevel = 0.50; s.mechLevel = 0.18; s.chatter = 0.015; s.gearWhine = 0.15;
+        s.mass = 265; s.vmax = 250; s.gears = 6; s.spread = 2.7; s.shiftTime = 0.06;
+        s.block = {{1150, 2400, 4400}};
+        s.grip = 1.00; s.squeal = 0.7; s.pedalTime = 0.13;
+    });
+
+    add("Ducati Monster 900", "904 cc desmo L-twin, dry clutch rattle", [](EngineSpec& s) {
+        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1; s.coldTurns = 2;
+        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
+        // 1993-1999, carburettors. 92 x 68 mm, 90 degrees, one shared crankpin: firing gaps of 270 and 450 degrees.
+        // Each cylinder has its own pipe and muffler, joined by a crossover under the engine.
+        s.cyl = layout({0, 270}, {0, 1}, {0.55, 0.72});
+        s.litres = 0.904; s.boreStroke = 1.353; s.compression = 9.2; s.idle = 1200; s.redline = 9000; s.inertia = 0.055;
+        s.breath = 1.8; s.friction = 0.6; s.evo = 122; s.evc = 380; s.ivo = 340; s.ivc = 592; s.burnVar = 0.07; s.topVar = 0.5; s.burnDur = 60;
+        s.headerDia = 0.0375;
+        s.exhaust = {{0.55, 0.0375, 11000, 0.98}, {0.42, 0.095, 6500, 0.95}, {0.08, 0.042, 12000, 0.99}};
+        s.crossAfter = 0; s.crossMix = 0.40; s.steep = 1.25; s.exNoise = 1.2; s.crackle = 0.40;
+        s.runnerLen = 0.18; s.plenum = 0.8; s.ductLen = 0.18;
+        s.inLevel = 0.45; s.mechLevel = 0.28;      // air-cooled fins and desmo rockers: a busy top end
+        s.dryClutch = 0.4;
+        s.mass = 280; s.vmax = 208; s.gears = 6; s.spread = 2.9; s.shiftTime = 0.14;    // with rider; tops out near 200 km/h
+        s.block = {{950, 2100, 4100}};
+        s.grip = 0.95; s.squeal = 0.7; s.pedalTime = 0.14;
+    });
+
+    add("KTM 790 Duke", "799 cc parallel twin, 75 degree offset crank, 285/435 firing", [](EngineSpec& s) {
+        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1;
+        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
+        // LC8c: crankpins offset 75 degrees give firing gaps of 285 and 435, a V-twin beat on an inline twin.
+        s.cyl = layout({0, 285}, {0, 0}, {0.42, 0.50});
+        s.litres = 0.799; s.boreStroke = 1.34; s.compression = 12.7; s.rodRatio = 1.9;
+        s.idle = 1400; s.redline = 10000; s.inertia = 0.045;
+        s.breath = 1.2; s.evo = 118; s.evc = 386; s.ivo = 334; s.ivc = 606; s.friction = 1.3; s.burnVar = 0.035; s.topVar = 0.5;
+        s.headerDia = 0.041;
+        s.exhaust = {{0.48, 0.046, 11500, 0.985}, {0.36, 0.088, 5000, 0.93}, {0.14, 0.050, 10500, 0.97}};
+        s.steep = 1.18; s.exNoise = 0.92; s.crackle = 0.22; s.catalyst = 0.25;
+        s.runnerLen = 0.17; s.plenum = 1.8; s.ductLen = 0.32;
+        s.inLevel = 0.43; s.mechLevel = 0.17; s.gearWhine = 0.08;
+        s.mass = 189; s.vmax = 230; s.gears = 6; s.spread = 2.7; s.shiftTime = 0.07;
+        s.block = {{950, 2100, 4100}};
+        s.grip = 0.95; s.squeal = 0.7; s.pedalTime = 0.13;
+    });
+
+    add("Cruiser V-twin", "1.8 L, 45 degree, uneven potato-potato beat", [](EngineSpec& s) {
+        s.reductionStart = true; s.startClatter = 1; s.startLoud = 2; s.coldTurns = 2.3;
+        s.caseLevel = 0.04; s.startOpen = 1; s.starterDecay = 20; s.starterGear = 0.06;
+        // A shared crankpin gives firing gaps of 315 and 405 degrees.
+        s.cyl = layout({0, 315}, {0, 0}, {0.37, 0.51});
+        s.litres = 1.8; s.boreStroke = 0.9; s.compression = 9.6; s.idle = 780; s.redline = 5600; s.inertia = 0.18;
+        s.evo = 116; s.evc = 388; s.ivo = 332; s.ivc = 604; s.burnVar = 0.09;
+        s.headerDia = 0.046;
+        s.exhaust = {{0.30, 0.060, 12000, 0.98}, {0.26, 0.070, 8300, 0.98}, {0.065, 0.0545, 12000, 0.99}};
+        s.steep = 1.4; s.exNoise = 0.9; s.airHz = 8900; s.puffs = 0.6; s.crackle = 0.25; s.inLevel = 0.35; s.mechLevel = 0.08; s.chatter = 0.015;
+        s.runnerLen = 0.16; s.plenum = 0.7; s.mass = 400; s.vmax = 185; s.gears = 6; s.spread = 3.3;
+        s.block = {{700, 1500, 3100}};
+        s.grip = 0.85; s.squeal = 0.7;
     });
 
     add("Two-stroke Dirt Bike", "200 cc single with an expansion chamber", [](EngineSpec& s) {
@@ -2034,212 +2326,6 @@ static std::vector<double> even(int n, double cycle = 720) {
         s.inLevel = 0.2; s.mechLevel = 0.22; s.propeller = true; s.propGear = 0.5625; s.propBlades = 3; s.propLevel = 0.75;
         s.block = {{520, 1200, 2400}};
         s.pedalTime = 0.9;                            // a big lever, moved with care
-    });
-
-    add("Fighter-plane V12", "27 L supercharged, twelve open stub exhausts", [](EngineSpec& s) {
-        // Every cylinder exhales through its own short stack: twelve separate "banks".
-        s.cyl = layout(even(12), {0, 11, 4, 7, 2, 9, 5, 6, 1, 10, 3, 8}, {0.16});
-        s.litres = 27; s.boreStroke = 0.9; s.compression = 6.0; s.idle = 600; s.redline = 3000; s.inertia = 8;
-        s.evo = 114; s.evc = 384; s.ivo = 340; s.ivc = 598; s.burnVar = 0.10;
-        s.headerDia = 0.062;
-        s.exhaust = {{0.16, 0.066, 14000, 0.99}};
-        s.steep = 1.3; s.crackle = 0.35; s.exNoise = 0.35; s.airHz = 1600; s.plenum = 14; s.runnerLen = 0.4;
-        s.blown = Blown::Roots; s.boostBar = 0.6; s.whistle = 0.35;
-        s.inLevel = 0.25; s.mechLevel = 0.20; s.propeller = true; s.propGear = 0.477; s.propBlades = 4; s.propLevel = 0.5;
-        s.block = {{600, 1300, 2600}};
-        s.pedalTime = 0.8;
-    });
-
-    add("Fart Engine", "100 cc natural gas single, one loose valve, no muffler", [](EngineSpec& s) {
-        s.kind = Kind::TwoStroke;
-        s.cyl = layout({0}, {0}, {0.05});
-        s.litres = 0.10; s.compression = 7; s.idle = 1500; s.redline = 8000; s.inertia = 0.006; s.friction = 1.5;
-        s.breath = 1.6; s.evo = 86; s.ivo = 116; s.burnVar = 0.25; s.burnDur = 60; s.flap = true;
-        s.headerDia = 0.040;
-        s.exhaust = {{0.10, 0.034, 2600, 0.90}, {0.05, 0.045, 2600, 0.90}};
-        s.crackle = 0.4;
-        s.runnerLen = 0.12; s.plenum = 0.6; s.ductLen = 0.25; s.inLevel = 0; s.mechLevel = 0;
-        s.mass = 80; s.vmax = 40; s.gears = 3; s.spread = 3.4; s.shiftTime = 0.15; s.grip = 0.70; s.squeal = 0; s.pedalTime = 0.10;
-    });
-
-    add("1.9 TDI", "1.9 L pump-injector diesel, clatter and early boost", [](EngineSpec& s) {
-        s.diesel = true;
-        s.cyl = layout(even(4), {0}, {0.24, 0.20, 0.21, 0.25});    // fires 1-3-4-2 into a short log manifold
-        s.litres = 1.9; s.boreStroke = 0.83; s.compression = 19; s.idle = 900; s.redline = 4700; s.inertia = 0.15;
-        s.breath = 0.85; s.evo = 128; s.evc = 372; s.ivo = 348; s.ivc = 578; s.burnVar = 0.05;
-        s.headerDia = 0.036;
-        s.exhaust = {{0.15, 0.045, 2800, 0.84}, {1.9, 0.055, 5500, 0.97}, {0.50, 0.160, 2400, 0.93}, {0.60, 0.054, 6000, 0.97}};
-        s.steep = 0.8; s.blown = Blown::Turbo; s.boostBar = 1.2; s.spool = 0.75; s.whistle = 1.4;
-        s.inLevel = 0.32; s.mechLevel = 0.50; s.plain = true; s.pumpInjector = true;
-        s.mass = 1350; s.vmax = 255; s.gears = 6; s.spread = 5.6; s.shiftTime = 0.25;    // long gears: tops out near 200 km/h
-        s.block = {{800, 1750, 3300}};
-        s.grip = 0.65;                             // front-wheel drive
-    });
-
-    add("Street Triple", "765 cc inline three, growl low down, howl up top", [](EngineSpec& s) {
-        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1;
-        s.starterGear = 0.20; s.startLoud = 1.15; s.startHiss = 0.20; s.fadeCrank = true;
-        // Fires every 240 degrees: 1.5 pulses per turn, between a twin's thump and a four's scream.
-        s.cyl = layout(even(3), {0}, {0.360, 0.350, 0.365});
-        s.litres = 0.765; s.boreStroke = 1.46; s.compression = 13.2; s.rodRatio = 1.9; s.idle = 1250; s.redline = 12600; s.inertia = 0.021;
-        s.breath = 1.25; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602; s.friction = 1.3; s.burnVar = 0.04;
-        s.headerDia = 0.038;
-        s.exhaust = {{0.42, 0.050, 12000, 0.98}, {0.40, 0.105, 8000, 0.955}, {0.11, 0.050, 12000, 0.99}};
-        s.steep = 1.2; s.airHz = 8200; s.idleHiss = 0.55; s.deep = 0.1; s.crackle = 0.5; s.runnerLen = 0.17; s.plenum = 1.8; s.ductLen = 0.3;
-        s.inLevel = 0.50; s.mechLevel = 0.18; s.chatter = 0.015; s.gearWhine = 0.15;
-        s.mass = 265; s.vmax = 250; s.gears = 6; s.spread = 2.7; s.shiftTime = 0.06;
-        s.block = {{1150, 2400, 4400}};
-        s.grip = 1.00; s.squeal = 0.7; s.pedalTime = 0.13;
-    });
-
-    add("2.0 TSI EA888", "2.0 L turbo hot hatch, quick spool, dual-clutch", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFlare = 0.4; s.startOpen = 1;
-        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 0.65;
-        // Fires 1-3-4-2. The manifold is cast into the head: 1+4 and 2+3 each share a port to the turbo.
-        s.cyl = {{0, 0, 0.16, 0}, {180, 0, 0.12, 1}, {360, 0, 0.16, 0}, {540, 0, 0.12, 1}};
-        s.litres = 2.0; s.boreStroke = 0.89; s.compression = 9.6; s.idle = 800; s.redline = 6800; s.inertia = 0.14;
-        s.breath = 0.80; s.headerDia = 0.040;
-        s.exhaust = {{0.15, 0.050, 3200, 0.85}, {1.9, 0.070, 6500, 0.97}, {0.45, 0.160, 2700, 0.94}, {0.50, 0.066, 7000, 0.97}};
-        s.steep = 0.95; s.crackle = 0.5;
-        s.blown = Blown::Turbo; s.boostBar = 0.9; s.spool = 0.65; s.bov = Valve::BlowOff; s.whistle = 1.1;
-        s.inLevel = 0.40; s.mechLevel = 0.22;
-        s.mass = 1450; s.vmax = 285; s.gears = 6; s.spread = 5.0; s.shiftTime = 0.08;    // tall top gear: tops out near 250 km/h
-        s.grip = 0.65;                             // front-wheel drive
-    });
-
-    add("VW Type 1 Flat-four", "1.6 L air-cooled bus engine, putters and clatters", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFast = 250; s.startOpen = 1;
-        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.1;
-        // Fires 1-4-3-2. The front cylinders (1, 3) reach the muffler through the heat exchangers, the rear ones directly.
-        s.cyl = layout(even(4), {0}, {0.85, 0.25, 0.88, 0.23});
-        s.litres = 1.584; s.boreStroke = 1.24; s.compression = 7.5; s.rodRatio = 1.99; s.idle = 850; s.redline = 4800; s.inertia = 0.13;
-        s.breath = 0.70; s.evo = 135.5; s.evc = 364; s.ivo = 352.5; s.ivc = 577; s.burnDur = 62;
-        s.burnVar = 0.25;                          // one small carburettor feeds all four through long pipes
-        s.friction = 1.8;                          // includes the cooling fan
-        s.headerDia = 0.034;
-        s.exhaust = {{0.50, 0.130, 2600, 0.93}, {0.22, 0.040, 8000, 0.97}};    // straight into the muffler, one tailpipe
-        s.steep = 0.9; s.crackle = 0.12; s.runnerLen = 0.28; s.plenum = 0.6; s.ductLen = 0.25;
-        s.inLevel = 0.30; s.mechLevel = 0.32; s.gearWhine = 0.3; s.plain = true;
-        s.mass = 1350; s.vmax = 132; s.gears = 4; s.spread = 4.63; s.shiftTime = 0.40;    // tops out near 100 km/h
-        s.block = {{950, 2100, 3900}};
-        s.grip = 0.65;
-    });
-
-    add("4-Rotor Wankel", "2.6 L peripheral port, 9500 rpm Le Mans scream", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFlare = 0.5; s.coldTurns = 0.6; s.startLoud = 3.6;
-        s.kind = Kind::Rotary;
-        // Four rotors, 90 degrees apart; each rotor's three faces share one exhaust port.
-        static constexpr double hdrLen[4] = {0.58, 0.61, 0.60, 0.59};
-        for (int r = 0; r < 4; ++r) for (int f = 0; f < 3; ++f)
-            s.cyl.push_back({r * 90.0 + f * 360.0, 0, hdrLen[r], r});
-        std::sort(s.cyl.begin(), s.cyl.end(), [](const CylSpec& a, const CylSpec& b) { return a.header < b.header; });
-        s.litres = 2.6; s.compression = 10.0; s.idle = 1400; s.redline = 9500; s.inertia = 0.14; s.breath = 1.25;
-        s.evo = 110; s.evc = 382; s.ivo = 336; s.ivc = 594; s.burnVar = 0.05; s.burnDur = 58;
-        s.headerDia = 0.048;
-        s.exhaust = {{1.5, 0.075, 13000, 0.99}, {0.25, 0.105, 8000, 0.97}, {0.25, 0.075, 13000, 0.99}};
-        s.steep = 1.35; s.crackle = 0.85; s.exNoise = 1.3;
-        s.runnerLen = 0.24; s.plenum = 4.0; s.ductLen = 0.35;
-        s.inLevel = 0.55; s.mechLevel = 0.10; s.gearWhine = 0.25;
-        s.mass = 850; s.vmax = 340; s.gears = 5; s.spread = 3.6; s.shiftTime = 0.09;
-        s.grip = 1.35; s.pedalTime = 0.12;
-    });
-
-    add("Cosworth GMA V12", "4.0 L, 12,100 rpm, the Gordon Murray T.50", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFast = 350; s.startFlare = 1.2; s.startBypass = 0.15; s.startLoud = 3.2;
-        // Real bore, stroke and compression. Valve timing and pipes are tuned to pull all the way to the limiter.
-        s.cyl = layout(even(12), {0, 1}, {0.433, 0.436, 0.439, 0.431, 0.435, 0.438, 0.432, 0.437, 0.434, 0.440, 0.433, 0.436});
-        s.litres = 3.994; s.boreStroke = 1.277; s.compression = 14; s.idle = 1050; s.redline = 12100; s.inertia = 0.105;
-        s.breath = 1.55; s.evo = 127; s.evc = 374; s.ivo = 356; s.ivc = 590; s.friction = 0.65; s.burnDur = 56; s.burnVar = 0.02;
-        s.headerDia = 0.045;
-        s.exhaust = {{0.39, 0.068, 13000, 0.98}, {0.30, 0.110, 6500, 0.96}, {0.35, 0.060, 13000, 0.98}};
-        s.steep = 1.12; s.catalyst = 1;
-        s.runnerLen = 0.26; s.plenum = 7; s.ductLen = 0.45; s.inLevel = 0.55; s.mechLevel = 0.16; s.gearWhine = 0.25;
-        s.block = {{1100, 2400, 4400}};
-        s.mass = 997; s.vmax = 364; s.gears = 6; s.spread = 3.9; s.shiftTime = 0.16;
-        s.grip = 1.10; s.pedalTime = 0.10;
-    });
-
-        add("VQ35 Trumpet V6", "3.5 L V6, test pipes, Y-pipe, straight-piped", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFlare = 1.2; s.startOpen = 1; s.startLoud = 3; s.caseLevel = 0.25;
-        // 60-degree V6, even-firing alternating banks; slightly uneven cast manifold runners
-        s.cyl = layout(even(6), {0, 1}, {0.52, 0.56, 0.60, 0.54, 0.58, 0.62});
-        s.litres = 3.5; s.boreStroke = 1.17; s.compression = 10.3; s.idle = 750; s.redline = 7100; s.inertia = 0.16;
-        s.evo = 120; s.evc = 382; s.ivo = 340; s.ivc = 598; s.burnVar = 0.055;
-        s.headerDia = 0.044;
-        // Test pipes -> long unresonated single midpipe -> hollow megaphone tip
-        s.exhaust = {{0.85, 0.060, 11000, 0.985}, {1.65, 0.076, 12000, 0.99}, {0.35, 0.105, 11000, 0.985}};
-        s.crossAfter = 0; s.crossMix = 0.85;       // Y-pipe merge gives it the signature brassy honk
-        s.steep = 1.45; s.exNoise = 1.3; s.crackle = 0.85;
-        s.inLevel = 0.45;
-        s.mass = 1520; s.vmax = 250; s.gears = 6; s.shiftTime = 0.20;
-        s.grip = 0.72;                             // RWD, rear tires already cooked
-    });
-
-    add("2 AM Fart Can Civic", "1.6 L SOHC, cat-delete, eBay 4-inch coffee can", [](EngineSpec& s) {
-        s.reductionStart = true; s.startFlare = 0.8; s.startOpen = 0.8;
-        s.caseLevel = 0.15; s.starterDecay = 20; s.startLoud = 1.7;
-        // Classic 1.6 L undersquare economy four with a cheap uneven manifold
-        s.cyl = layout(even(4), {0}, {0.45, 0.52, 0.48, 0.55});
-        s.litres = 1.6; s.boreStroke = 0.83; s.compression = 9.6; s.idle = 760; s.redline = 7200; s.inertia = 0.085;
-        s.evo = 122; s.evc = 380; s.ivo = 342; s.ivc = 598; s.burnVar = 0.06;
-        s.headerDia = 0.038;
-        // Long straight midpipe (no resonator) -> hollow tin-can muffler -> 4-inch megaphone tip
-        s.exhaust = {{2.2, 0.058, 12000, 0.985}, {0.42, 0.135, 9500, 0.98}, {0.18, 0.102, 14000, 0.99}};
-        s.steep = 1.45; s.exNoise = 1.35; s.crackle = 0.75;
-        s.inLevel = 0.55;                          // AutoZone cone filter sucking hot engine-bay air
-        s.mass = 1080; s.vmax = 195; s.gears = 5; s.spread = 3.5; s.shiftTime = 0.25;
-        s.grip = 0.60;                             // FWD on bald all-seasons
-    });
-
-    add("Ducati Monster 900", "904 cc desmo L-twin, dry clutch rattle", [](EngineSpec& s) {
-        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1; s.coldTurns = 2;
-        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
-        // 1993-1999, carburettors. 92 x 68 mm, 90 degrees, one shared crankpin: firing gaps of 270 and 450 degrees.
-        // Each cylinder has its own pipe and muffler, joined by a crossover under the engine.
-        s.cyl = layout({0, 270}, {0, 1}, {0.55, 0.72});
-        s.litres = 0.904; s.boreStroke = 1.353; s.compression = 9.2; s.idle = 1200; s.redline = 9000; s.inertia = 0.055;
-        s.breath = 1.8; s.friction = 0.6; s.evo = 122; s.evc = 380; s.ivo = 340; s.ivc = 592; s.burnVar = 0.07; s.burnDur = 60;
-        s.headerDia = 0.0375;
-        s.exhaust = {{0.55, 0.0375, 11000, 0.98}, {0.42, 0.095, 6500, 0.95}, {0.08, 0.042, 12000, 0.99}};
-        s.crossAfter = 0; s.crossMix = 0.40; s.steep = 1.25; s.exNoise = 1.2; s.crackle = 0.40;
-        s.runnerLen = 0.18; s.plenum = 0.8; s.ductLen = 0.18;
-        s.inLevel = 0.45; s.mechLevel = 0.28;      // air-cooled fins and desmo rockers: a busy top end
-        s.dryClutch = 0.4;
-        s.mass = 280; s.vmax = 208; s.gears = 6; s.spread = 2.9; s.shiftTime = 0.14;    // with rider; tops out near 200 km/h
-        s.block = {{950, 2100, 4100}};
-        s.grip = 0.95; s.squeal = 0.7; s.pedalTime = 0.14;
-    });
-
-    add("KTM 790 Duke", "799 cc parallel twin, 75 degree offset crank, 285/435 firing", [](EngineSpec& s) {
-        s.reductionStart = true; s.caseLevel = 0.04; s.starterDecay = 20; s.startOpen = 1;
-        s.spragStart = true; s.startLoud = 1.1; s.startHiss = 0.25; s.fadeCrank = true;
-        // LC8c: crankpins offset 75 degrees give firing gaps of 285 and 435, a V-twin beat on an inline twin.
-        s.cyl = layout({0, 285}, {0, 0}, {0.42, 0.50});
-        s.litres = 0.799; s.boreStroke = 1.34; s.compression = 12.7; s.rodRatio = 1.9;
-        s.idle = 1400; s.redline = 10000; s.inertia = 0.045;
-        s.breath = 1.2; s.evo = 118; s.evc = 386; s.ivo = 334; s.ivc = 606; s.friction = 1.3; s.burnVar = 0.035;
-        s.headerDia = 0.041;
-        s.exhaust = {{0.48, 0.046, 11500, 0.985}, {0.36, 0.088, 5000, 0.93}, {0.14, 0.050, 10500, 0.97}};
-        s.steep = 1.18; s.exNoise = 0.92; s.crackle = 0.22; s.catalyst = 0.25;
-        s.runnerLen = 0.17; s.plenum = 1.8; s.ductLen = 0.32;
-        s.inLevel = 0.43; s.mechLevel = 0.17; s.gearWhine = 0.08;
-        s.mass = 189; s.vmax = 230; s.gears = 6; s.spread = 2.7; s.shiftTime = 0.07;
-        s.block = {{950, 2100, 4100}};
-        s.grip = 0.95; s.squeal = 0.7; s.pedalTime = 0.13;
-    });
-
-    add("Challenge V8", "3.6 L flat-plane V8, straight pipes with an X-pipe", [](EngineSpec& s) {
-        s.reductionStart = true; s.startOpen = 1; s.startFlare = 0.9;
-        // 1-8-3-6-4-5-2-7, alternating banks every 90 degrees.
-        s.cyl = layout(even(8), {0, 1}, {0.56});
-        s.litres = 3.586; s.boreStroke = 85.0 / 79; s.compression = 11;
-        s.idle = 1050; s.redline = 8500; s.inertia = 0.12;
-        s.breath = 1.25; s.evo = 120; s.evc = 382; s.ivo = 338; s.ivc = 602;
-        s.exhaust = {{0.84, 0.060, 13000, 0.99}, {0.46, 0.060, 13000, 0.99}};
-        s.crossAfter = 0; s.crossMix = 0.48; s.steep = 1.28; s.crackle = 0.65;
-        s.runnerLen = 0.22; s.inLevel = 0.38;
-        s.mass = 1170; s.vmax = 295; s.spread = 4.0; s.shiftTime = 0.15;
-        s.grip = 1.1; s.pedalTime = 0.13;
     });
 
     return list;
@@ -2491,6 +2577,12 @@ private:
         std::fwrite("data", 1, 4, f); u32(n);
     }
 };
+
+// An engine's name as a file name: only letters, digits, dots and dashes.
+[[maybe_unused]] static std::string fileName(std::string name) {
+    for (char& c : name) if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') c = '_';
+    return name;
+}
 
 [[maybe_unused]] static bool renderFile(const EngineSpec& spec, const std::string& path, double seconds, int mic = 0, bool log = false) {
     Engine e(spec); Studio st; AutoDriver d; WavWriter w;
@@ -2751,7 +2843,7 @@ private:
     }
 private:
     using Clock = std::chrono::steady_clock;
-    Clock::time_point gasUntil{}, brakeUntil{}, clutchUntil{};
+    Clock::time_point gasUntil{}, brakeUntil{}, clutchUntil{}, launchUntil{};
     std::string in; bool repeating = false;
 
     void sequence(const std::string& p, char end, Clock::time_point now, std::vector<int>& keys) {
@@ -2778,6 +2870,11 @@ private:
         else if (k == 's') pedalKey(braking, brakeUntil);
         else if (k == 'v') { pedalKey(clutch, clutchUntil); return; }
         else if (event == 2 && k != '+' && k != '=' && k != '-') return;             // one press is one action
+        else if (k == 'b' && !realKeys) {                                            // a held key looks like many presses here
+            const bool repeat = now < launchUntil;
+            launchUntil = now + std::chrono::milliseconds(repeat ? 200 : 700);
+            if (repeat) return;
+        }
         if (event != 3) keys.push_back(k);
     }
     termios old{};
@@ -2903,6 +3000,16 @@ static std::string bar(double x, int width, double redFrom = 2) {
     return s + "\x1b[0m";
 }
 
+// Grey text, with the parts between * in bold.
+static std::string styled(const char* text) {
+    std::string s = "\x1b[38;5;245m"; bool bold = false;
+    for (; *text; ++text) {
+        if (*text == '*') { bold = !bold; s += bold ? "\x1b[0;1m" : "\x1b[0;38;5;245m"; }
+        else s += *text;
+    }
+    return s + "\x1b[0m";
+}
+
 // Fills from the middle: right when speeding up, left when braking. Full scale is 1.6 g.
 static std::string gMeter(double g, int width) {
     const int mid = width / 2, n = static_cast<int>(std::lround(clampd(g / 1.6, -1, 1) * mid));
@@ -2920,6 +3027,43 @@ static std::string gMeter(double g, int width) {
 
 static std::atomic<bool> g_quit{false};
 
+// Times a standing start up to a speed, and braking from it to a stop, in simulated seconds. Below 0 = none.
+struct RunTimer {
+    double target;                                       // km/h
+    double start = -1, stop = -1, metres = -1;           // last results
+    double starting = -1, stopping = -1, travelled = 0;  // the run going on now
+    double top = 0, was = 0;
+    void update(double kmh, double brake, double dt) {
+        const double still = 0.5;                        // brakes let go near 0, so it never quite gets there
+        if (kmh < still) starting = top = 0;
+        else if (starting >= 0) {
+            top = std::max(top, kmh);
+            if (kmh < top - 5) starting = -1;            // slowed down, so not a run
+            else if (kmh >= target) { start = starting + dt * (target - was) / (kmh - was); starting = -1; }
+            else starting += dt;
+        }
+        if (brake < 0.05) stopping = -1;
+        else if (was > target && kmh <= target) {
+            stopping = dt * (target - kmh) / (was - kmh);
+            travelled = stopping * (target + kmh) / 7.2;
+        } else if (stopping >= 0) {
+            stopping += dt; travelled += dt * (was + kmh) / 7.2;
+            if (kmh < still) { stop = stopping; metres = travelled; stopping = -1; }
+        }
+        was = kmh;
+    }
+};
+
+// Kept until you clear it or change engines.
+struct Readings {
+    double braking = 0, acceleration = 0;                // peak g
+    RunTimer metric{100}, imperial{60 * 1.609344};
+    void update(const Telemetry& t, double dt) {
+        braking = std::min(braking, t.g); acceleration = std::max(acceleration, t.g);
+        metric.update(t.kmh, t.brake, dt); imperial.update(t.kmh, t.brake, dt);
+    }
+};
+
 static int runInteractive() {
     const std::vector<EngineSpec> specs = makeEngines();
     Studio studio;
@@ -2929,9 +3073,9 @@ static int runInteractive() {
     std::unique_ptr<Engine> incoming, outgoing;
     int cmdShift = 0; bool cmdIgnition = false, cmdCold = false, cmdAuto = false;
     Telemetry shown; std::vector<float> recorded; bool recording = false;
-    struct GPeaks { double braking = 0, acceleration = 0; } peaks;
+    Readings readings;
     std::atomic<double> thrCmd{0}, brakeCmd{0}, clutchCmd{0}, cpu{0};
-    std::atomic<bool> autoOn{false}, autoGear{false}, traction{true}, tooFast{false}, stallOpt{false};
+    std::atomic<bool> autoOn{false}, autoGear{false}, traction{true}, tooFast{false}, stallOpt{false}, launch{false};
 
     int current = 0;
     auto running = std::make_unique<Engine>(specs[0]);
@@ -2952,6 +3096,11 @@ static int runInteractive() {
         }
         if (autoOn) { running->setStall(false); driver.drive(*running, frames / static_cast<double>(RATE)); }
         else { running->setStall(stallOpt); running->setThrottle(thrCmd); running->setBrake(brakeCmd); running->setClutch(clutchCmd); running->setAutomatic(autoGear); }
+        if (launch) {                                     // clutch in until first gear is in
+            const Telemetry t = running->telemetry();
+            if (!t.launch) running->setClutch(1);
+            if (!t.shifting && t.gear != 1) running->shift(t.gear ? -1 : 1);
+        }
         running->setTraction(traction);
 
         const bool changingEngine = next != nullptr;
@@ -2970,9 +3119,8 @@ static int runInteractive() {
         cpu = cpu * 0.95 + 0.05 * used / (frames / static_cast<double>(RATE));
         std::lock_guard<std::mutex> l(mx);
         shown = running->telemetry();
-        if (changingEngine) peaks = {};
-        peaks.braking = std::min(peaks.braking, shown.g);
-        peaks.acceleration = std::max(peaks.acceleration, shown.g);
+        if (changingEngine) readings = {};
+        readings.update(shown, frames / static_cast<double>(RATE));
         if (recording) recorded.insert(recorded.end(), out, out + frames * 2);
     };
 
@@ -2984,8 +3132,8 @@ static int runInteractive() {
         return 1;
     }
 
-    Console con; Gamepad pad; WavWriter wav; std::string note; int recCount = 0;
-    double latched = 0, blip = 0; unsigned frame = 0;
+    Console con; Gamepad pad; WavWriter wav; std::string note, recName;
+    double latched = 0, blip = 0; unsigned frame = 0; bool mph = false; Telemetry t;
     auto last = std::chrono::steady_clock::now(), start = last;
     double noteUntil = 0, limitUntil = 0;
     bool padWas = false, padDriving = false, usingPad = false;
@@ -3010,6 +3158,7 @@ static int runInteractive() {
         int want = current;
         for (int k : keys) {
             if (k >= 'A' && k <= 'Z') k += 32;
+            if (k < 128 && std::strchr("ws0123456789 xzeka", k)) launch = false;       // calls off launch control
             if (k == 'q' || k == 3) g_quit = true;
             else if (k == 'w' || k == 's') { if (autoOn) { autoOn = false; say("Auto-drive off, you have the pedals"); } latched = 0; }
             else if (k >= '0' && k <= '9') { latched = k == '0' ? 0 : (k - '0') / 9.0; autoOn = false; }
@@ -3020,8 +3169,16 @@ static int runInteractive() {
             else if (k == 'z') { std::lock_guard<std::mutex> l(mx); cmdShift = -1; }
             else if (k == 'e') { std::lock_guard<std::mutex> l(mx); cmdIgnition = true; }
             else if (k == 'k') { autoOn = false; latched = 0; say("Cold start: the engine stops first"); std::lock_guard<std::mutex> l(mx); cmdCold = true; }
-            else if (k == 'a') { autoOn = !autoOn; std::lock_guard<std::mutex> l(mx); cmdAuto = true; }
-            else if ((k == 'g' || k == 't') && specs[want].propeller) continue;     // no gearbox or wheels
+            else if (k == 'a') { autoOn = !autoOn; latched = 0; std::lock_guard<std::mutex> l(mx); cmdAuto = true; }
+            else if ((k == 'g' || k == 't' || k == 'b') && specs[want].propeller) continue;     // no gearbox or wheels
+            else if (k == 'b') {                          // holds both pedals, then lets go of the brake
+                if (launch) { launch = false; latched = 1; say("Full gas until you press W, S or 0-9"); }
+                else if (!t.running) say("Launch control needs a running engine");
+                else if (t.kmh > 3) say("Launch control starts from a standstill: stop first");
+                else { autoOn = false; latched = noteUntil = 0; launch = true; }
+            }
+            else if (k == 'u') mph = !mph;
+            else if (k == 8 || k == 127) { say("Peaks and times cleared"); std::lock_guard<std::mutex> l(mx); readings = {}; }     // Backspace
             else if (k == 'g') { autoGear = !autoGear; say(autoGear ? "Automatic gearbox: just use the gas and brake" : usingPad ? "Manual gearbox: X/Z or RB/LB shift up/down" : "Manual gearbox: X/Z shift up/down"); }
             else if (k == 't') { traction = !traction; say(traction ? "Traction control on" : "Traction control off: expect wheelspin"); }
             else if (k == 'l') { stallOpt = !stallOpt; say(stallOpt ? "Stalling on: let the clutch out at idle to stall" : "Stalling off: clutch launch assist on"); }
@@ -3030,33 +3187,33 @@ static int runInteractive() {
             else if (k == '-') studio.volume = std::max(0.0, studio.volume - 0.1);
             else if (k == 'r') {
                 if (!wav.active()) {
-                    std::string name;
-                    do { name = "engine_recording_" + std::to_string(++recCount) + ".wav"; FILE* f = std::fopen(name.c_str(), "rb"); if (!f) break; std::fclose(f); } while (true);
-                    if (wav.open(name)) { std::lock_guard<std::mutex> l(mx); recorded.clear(); recording = true; say("Recording to " + name); }
+                    int n = 0; std::error_code ec;
+                    do recName = fileName(specs[want].name) + "_recording_" + std::to_string(++n) + ".wav"; while (std::filesystem::exists(recName, ec));
+                    if (wav.open(recName)) { std::lock_guard<std::mutex> l(mx); recorded.clear(); recording = true; say("Recording to " + recName); }
                     else say("Could not create a file in this folder");
                 } else {
                     std::vector<float> rest; { std::lock_guard<std::mutex> l(mx); recording = false; rest.swap(recorded); }
-                    wav.write(rest.data(), rest.size()); wav.close(); say("Recording saved: engine_recording_" + std::to_string(recCount) + ".wav");
+                    wav.write(rest.data(), rest.size()); wav.close(); say("Recording saved: " + recName);
                 }
             }
         }
         if (padOnPedals && !padDriving) {
-            latched = 0;
+            latched = 0; launch = false;
             if (autoOn) { autoOn = false; say("Auto-drive off, you have the pedals"); }
         }
         padDriving = padOnPedals;
         if (want != current) {
-            current = want; latched = 0;
+            current = want; latched = 0; launch = false;
             auto e = std::make_unique<Engine>(specs[current]); e->setCold(0); e->start();     // K plays the cold start
             std::lock_guard<std::mutex> l(mx); incoming = std::move(e);
         }
-        thrCmd = std::max({con.gasLevel(), padGas, latched, blip > 0 ? 0.85 : 0.0});
-        brakeCmd = std::max(con.braking ? 0.85 : 0.0, padBrake);
+        thrCmd = std::max({con.gasLevel(), padGas, latched, blip > 0 ? 0.85 : 0.0, launch ? 1.0 : 0.0});
+        brakeCmd = std::max(con.braking || launch ? 0.85 : 0.0, padBrake);
         clutchCmd = std::max(con.clutch ? 1.0 : 0.0, pad.clutch());
         if (tooFast.exchange(false)) say("Too fast for that gear: it would over-rev the engine");
 
-        Telemetry t; GPeaks peak; std::vector<float> rec; std::unique_ptr<Engine> dead; bool isRec;
-        { std::lock_guard<std::mutex> l(mx); t = shown; peak = peaks; rec.swap(recorded); dead = std::move(outgoing); isRec = recording; }
+        Readings seen; std::vector<float> rec; std::unique_ptr<Engine> dead; bool isRec;
+        { std::lock_guard<std::mutex> l(mx); t = shown; seen = readings; rec.swap(recorded); dead = std::move(outgoing); isRec = recording; }
         dead.reset();
         if (t.limiter) limitUntil = T + 0.2;                      // the limiter cuts in bursts
         if (wav.active() && !rec.empty()) wav.write(rec.data(), rec.size());
@@ -3069,12 +3226,15 @@ static int runInteractive() {
         const EngineSpec& s = specs[current];
         std::string o = "\x1b[H"; char line[320];
         auto put = [&](const std::string& x) { o += x + "\x1b[K\r\n"; };
-        put("\x1b[1m  FIRING ORDER\x1b[0m\x1b[38;5;245m   simulated live, no samples\x1b[0m");
-        const int rows = (static_cast<int>(specs.size()) + 2) / 3;
+        constexpr int rows = 5, perPage = 3 * rows;
+        const int count = static_cast<int>(specs.size()), page = current / perPage;
+        const std::string pageNote = "page " + std::to_string(page + 1) + " of " + std::to_string((count - 1) / perPage + 1);
+        std::snprintf(line, sizeof line, "*  FIRING ORDER*   simulated live, no samples%35s", pageNote.c_str());
+        put(styled(line));
         for (int r = 0; r < rows; ++r) {
             std::string x = " ";
             for (int c = 0; c < 3; ++c) {
-                const int i = r + c * rows; if (i >= static_cast<int>(specs.size())) continue;
+                const int i = page * perPage + r + c * rows; if (i >= count) break;
                 std::snprintf(line, sizeof line, i == current ? "\x1b[48;5;25;97m %2d %-20.20s \x1b[0m" : "\x1b[38;5;250m %2d %-20.20s \x1b[0m", i + 1, specs[i].name.c_str());
                 x += " "; x += line;
             }
@@ -3084,23 +3244,36 @@ static int runInteractive() {
         put("  \x1b[38;5;245m" + s.blurb + "\x1b[0m");
         const double scale = s.redline * 1.08;
         const bool shiftNow = t.gear > 0 && t.gear < s.gears && t.rpm > s.redline * 0.93;
-        std::snprintf(line, sizeof line, "  \x1b[1m%6.0f\x1b[0m rpm  ", t.rpm);
-        put(line + bar(t.rpm / scale, 54, 1 / 1.08 - 0.03) +
+        std::snprintf(line, sizeof line, "  *%6.0f* rpm  ", t.rpm);
+        put(styled(line) + bar(t.rpm / scale, 54, 1 / 1.08 - 0.03) +
             (T < limitUntil ? " \x1b[1;38;5;196mLIMIT\x1b[0m" : shiftNow ? " \x1b[1;38;5;78m\u25B2 SHIFT\x1b[0m" : ""));
         auto displayG = [](double g) { return std::fabs(g) < 0.005 ? 0.0 : g; };
-        std::snprintf(line, sizeof line, "  %+6.2f g    ", displayG(t.g));
-        const std::string meter = line + gMeter(t.g, 46);
-        std::snprintf(line, sizeof line, "  peak %5.2f %+.2f", displayG(peak.braking), peak.acceleration);
-        put(meter + line);
-        put("  gas   " + bar(t.throttle, 26) + "   brake " + bar(t.brake, 12) + "   clutch " + bar(1 - t.clutch, 8));
+        std::snprintf(line, sizeof line, "  *%+6.2f* g    ", displayG(t.g));
+        const std::string meter = styled(line) + gMeter(t.g, 46);
+        std::snprintf(line, sizeof line, "  peak *%5.2f* *%+.2f*", displayG(seen.braking), seen.acceleration);
+        put(meter + styled(line));
+        put(styled("  gas         ") + bar(t.throttle, 26) + styled("   brake ") + bar(t.brake, 12) + styled("   clutch ") + bar(1 - t.clutch, 8));
+        put("");
         std::string g = s.propeller ? "prop" : (t.gear == 0 ? "N" : std::to_string(t.gear));
         auto whole = [](double v) { return std::round(v) + 0.0; };   // never "-0"
-        std::snprintf(line, sizeof line, "  gear \x1b[1m%-4s\x1b[0m  %3.0f km/h   %4.0f kW   %5.0f Nm   manifold %4.2f bar", g.c_str(), whole(t.kmh), whole(t.kw), whole(t.nm), t.map * 1.013);
+        std::snprintf(line, sizeof line, "  gear *%-4s*     *%3.0f* %-4s     *%4.0f* kW     *%5.0f* Nm     manifold *%4.2f* bar",
+                      g.c_str(), whole(mph ? t.kmh / 1.609344 : t.kmh), mph ? "mph" : "km/h", whole(t.kw), whole(t.nm), t.map * 1.013);
+        put(styled(line));
+        const RunTimer& run = mph ? seen.imperial : seen.metric;
+        auto timed = [](double now, double last, const char* fmt) {                 // amber while it counts
+            char v[24] = "   --"; const bool live = now > 0;
+            if (live || last >= 0) std::snprintf(v, sizeof v, fmt, live ? now : last);
+            return (live ? "\x1b[1;38;5;214m" : "\x1b[1m") + std::string(v) + "\x1b[0m";
+        };
+        const double unit = mph ? 3.28084 : 1;                                      // feet or metres
+        put(styled(mph ? "  0-60 mph    " : "  0-100 km/h  ") + timed(run.starting, run.start, "%5.2f") +
+            styled(mph ? " s          60-0 mph    " : " s          100-0 km/h  ") + timed(run.stopping, run.stop, "%5.2f") + styled(" s  ") +
+            timed(run.stopping > 0 ? run.travelled * unit : -1, run.metres * unit, "%5.1f") + styled(mph ? " ft" : " m"));
+        std::snprintf(line, sizeof line, "  \x1b[38;5;245mgearbox\x1b[0m %s  \x1b[38;5;245mtraction\x1b[0m %s  \x1b[38;5;245mstalling\x1b[0m %s  \x1b[38;5;245mmic\x1b[0m %s  \x1b[38;5;245mvolume\x1b[0m %.0f%%",
+                      s.propeller ? "none" : (autoOn ? "auto-drive" : autoGear ? "automatic" : "manual"), traction ? "on" : "off", stallOpt ? "on" : "off", micName(studio.mic), studio.volume * 100);
         put(line);
-        std::snprintf(line, sizeof line, "  \x1b[38;5;245mgearbox\x1b[0m %s   \x1b[38;5;245mtraction\x1b[0m %s   \x1b[38;5;245mmic\x1b[0m %s   \x1b[38;5;245mvolume\x1b[0m %.0f%%",
-                      s.propeller ? "none" : (autoOn ? "auto-drive" : autoGear ? "automatic" : "manual"), traction ? "on" : "off", micName(studio.mic), studio.volume * 100);
-        put(line);
-        const char* doing = t.launch ? "\x1b[1;38;5;214mlaunch control: let go of the brake\x1b[0m"
+        const char* doing = launch ? "\x1b[1;38;5;214mlaunch control: press B again to go\x1b[0m"
+                          : t.launch ? "\x1b[1;38;5;214mlaunch control: let go of the brake\x1b[0m"
                           : std::fabs(t.slip) > 0.3 && t.kmh > 1 ? (t.slip > 0 ? "\x1b[1;38;5;196mwheelspin\x1b[0m" : "\x1b[1;38;5;196mwheels locking\x1b[0m")
                           : t.traction ? "\x1b[38;5;214mtraction control\x1b[0m"
                           : t.clutchSlip ? "\x1b[38;5;245mclutch slipping\x1b[0m" : "";
@@ -3112,10 +3285,12 @@ static int runInteractive() {
             put("  \x1b[1mRT\x1b[0m gas  \x1b[1mLT\x1b[0m brake  \x1b[1mRB\x1b[0m/\x1b[1mLB\x1b[0m gear up/down  \x1b[1mLS down\x1b[0m clutch  \x1b[1mD-pad L/R\x1b[0m engine");
             put("  \x1b[1mB\x1b[0m automatic gearbox  \x1b[1mX\x1b[0m traction control  \x1b[1mY\x1b[0m auto-drive  \x1b[1mL3\x1b[0m blip  \x1b[1mA\x1b[0m cold start");
             put("  \x1b[1mStart\x1b[0m ignition  \x1b[1mBack\x1b[0m mic  \x1b[1mR3\x1b[0m record  \x1b[1mD-pad U/D\x1b[0m volume  \x1b[1mQ\x1b[0m quit");
+            put("  Keyboard: \x1b[1mB\x1b[0m launch control  \x1b[1mU\x1b[0m km/h or mph  \x1b[1mBackspace\x1b[0m clear peaks and times");
         } else {
             put("  \x1b[1mW\x1b[0m/\u2191 gas  \x1b[1mS\x1b[0m/\u2193 brake  \x1b[1mV\x1b[0m clutch  \x1b[1mSpace\x1b[0m blip  \x1b[1m0-9\x1b[0m hold throttle  \x1b[1mX\x1b[0m/\x1b[1mZ\x1b[0m gear up/down");
-            put("  \x1b[1mG\x1b[0m automatic gearbox  \x1b[1mT\x1b[0m traction control  \x1b[1mE\x1b[0m ignition  \x1b[1mA\x1b[0m auto-drive  \x1b[1mL\x1b[0m stalling");
-            put("  \x1b[1m\u2190 \u2192\x1b[0m engine  \x1b[1mK\x1b[0m cold start  \x1b[1mC\x1b[0m mic  \x1b[1mR\x1b[0m record  \x1b[1m+/-\x1b[0m volume  \x1b[1mQ\x1b[0m quit");
+            put("  \x1b[1mB\x1b[0m launch control  \x1b[1mG\x1b[0m automatic gearbox  \x1b[1mT\x1b[0m traction control  \x1b[1mL\x1b[0m stalling");
+            put("  \x1b[1m\u2190 \u2192\x1b[0m engine  \x1b[1mE\x1b[0m ignition  \x1b[1mK\x1b[0m cold start  \x1b[1mA\x1b[0m auto-drive  \x1b[1mU\x1b[0m km/h or mph");
+            put("  \x1b[1mC\x1b[0m mic  \x1b[1m+/-\x1b[0m volume  \x1b[1mR\x1b[0m record  \x1b[1mBackspace\x1b[0m clear peaks and times  \x1b[1mQ\x1b[0m quit");
         }
         std::string warn = cpu > 0.9 ? "This computer cannot keep up; build with optimisation (-O2)" : "";
         o += "  \x1b[38;5;214m" + (T < noteUntil ? note : warn) + "\x1b[0m\x1b[K\x1b[J";
@@ -3221,13 +3396,12 @@ int main(int argc, char** argv) {
         std::error_code ec; std::filesystem::create_directories(argv[2], ec);     // a failure shows up when writing
         for (size_t i = 0; i < specs.size(); ++i) {
             char num[24]; std::snprintf(num, sizeof num, "%02d_", static_cast<int>(i + 1));
-            std::string f = specs[i].name; for (char& c : f) if (c == ' ') c = '_';
-            if (!renderFile(specs[i], std::string(argv[2]) + "/" + num + f + ".wav", sec)) return 1;
+            if (!renderFile(specs[i], std::string(argv[2]) + "/" + num + fileName(specs[i].name) + ".wav", sec)) return 1;
         }
         return 0;
     }
     if (cmd == "--test") return selfTest(specs);
-    if (cmd == "--version") { std::puts("firing-order 1.4.0"); return 0; }
+    if (cmd == "--version") { std::puts("firing-order 1.5.0"); return 0; }
     return usage(cmd == "--help" || cmd == "-h" ? 0 : 1);
 }
 #endif  // FIRING_ORDER_NO_APP
