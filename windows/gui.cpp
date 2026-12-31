@@ -164,7 +164,7 @@ struct Sound {
 static Sound* S;
 
 // ---------------------------------------------------------------- stato dell'applicazione
-enum Id { None = 0, BIgn, BAuto, BGear, BTrac, BMic0, BMic1, BMic2, BUp, BDown, PClutch, PBrake, PGas, BRec, BVol, BHelp, BFull, BUpd,
+enum Id { None = 0, BIgn, BAuto, BGear, BTrac, BMic0, BMic1, BMic2, BUp, BDown, PClutch, PBrake, PGas, BRec, BVol, BHelp, BFull, BUpd, BAut,
           BTabDrive, BTabQuiz, BToast, QStart, QNext, QOpt0 = 100, LItem = 200 };
 struct Hit { int id; RectF r; };
 struct Quiz { int state = 0;   /* 0 invito, 1 ascolto, 2 risposta, 3 fine */
@@ -285,6 +285,7 @@ static void act(int id) {
         case BDown: gearCmd(-1); break;
         case BRec: if (A.mode == 0) toggleRec(); break;
         case BHelp: A.help = !A.help; break;
+        case BAut: { static double t[7]{}; static int n = 0; t[n % 7] = A.clock; ++n; if (n >= 7 && A.clock - t[n % 7] <= 3.5) { n = 0; MessageBoxW(A.w, L"Mario Spiezio", L"Ideato da", MB_OK); } break; } // sette clic sulla versione
         case BUpd: if (agg.stato == Aggiornatore::Disponibile) agg.installa(); else if (agg.stato != Aggiornatore::Pronta) agg.controlla(); break;
         case BFull: fullscreen(); break;
         case BTabDrive: setMode(0); break;
@@ -608,11 +609,11 @@ static void drawQuiz(Graphics& g) {
     else text(g, L"Fai clic sulla risposta o premi 1, 2, 3, 4", Med, 15, cx, 700, C(MUTE), 0);
 }
 static void drawHelp(Graphics& g) {
-    { gp::SolidBrush b(C(0x0A0B0B, 215)); g.FillRectangle(&b, -4000.f, -4000.f, 9000.f, 9000.f); } A.hits.clear(); { using Ag = Aggiornatore; const int st = agg.stato; if (st != Ag::Pronta && st != Ag::Scarico && st != Ag::Controllo) hit(BUpd, RectF(778, 104, 240, 40)); } hit(BHelp, RectF(-4000, -4000, 9000, 9000));
+    { gp::SolidBrush b(C(0x0A0B0B, 215)); g.FillRectangle(&b, -4000.f, -4000.f, 9000.f, 9000.f); } A.hits.clear(); { using Ag = Aggiornatore; const int st = agg.stato; if (st != Ag::Pronta && st != Ag::Scarico && st != Ag::Controllo) hit(BUpd, RectF(778, 104, 240, 40)); hit(BAut, RectF(738, 146, 282, 20)); } hit(BHelp, RectF(-4000, -4000, 9000, 9000));
     panel(g, RectF(230, 80, 820, 600)); text(g, L"Come si guida", Semi, 36, 262, 124, C(CREAM));
     { using Ag = Aggiornatore; const int st = agg.stato; const RectF r(778, 104, 240, 40); wstring v, e; { std::lock_guard<std::mutex> l(agg.mx); v = agg.versione; e = agg.errore; } const bool hot = st == Ag::Disponibile;
       box(g, r, 6, C(hot ? ORANGE : A.hot == BUpd ? 0x3A3F40 : 0x2D3132)); text(g, hot ? L"Aggiorna alla " + v : st == Ag::Controllo ? wstring(L"Controllo\u2026") : st == Ag::Scarico ? L"Scarico " + num(agg.perc) + L"%" : st == Ag::Pronta ? wstring(L"Riavvio\u2026") : wstring(L"Cerca aggiornamenti"), Semi, 17, 898, 124, C(hot ? 0x17191A : CREAM), 0);
-      text(g, st == Ag::Aggiornata ? L"Hai l'ultima versione (" + widen(FO_VERSIONE) + L")" : st == Ag::Errore ? e : L"Versione " + widen(FO_VERSIONE), Med, 13, 1018, 154, C(st == Ag::Errore ? 0xFF7A66 : MUTE), 1); }
+      text(g, st == Ag::Aggiornata ? L"Hai l'ultima versione (" + widen(FO_VERSIONE) + L") \u00B7 spimari" : st == Ag::Errore ? e : L"Versione " + widen(FO_VERSIONE) + L" \u00B7 spimari", Med, 13, 1018, 154, C(st == Ag::Errore ? 0xFF7A66 : MUTE), 1); }
     const wchar_t* k[][2] = {{L"W o freccia su", L"Gas"}, {L"S o freccia giù", L"Freno"}, {L"X  e  Z", L"Marcia su e giù"}, {L"V", L"Frizione"}, {L"Spazio", L"Colpo di gas"}, {L"1-9  e  0", L"Gas fisso, 0 lo lascia"}, {L"Frecce lati", L"Cambia motore"},
         {L"E", L"Accendi e spegni"}, {L"A", L"Pilota automatico"}, {L"G", L"Cambio automatico"}, {L"T", L"Controllo di trazione"}, {L"C", L"Cambia microfono"}, {L"R", L"Registra in WAV"}, {L"+  e  -", L"Volume"}, {L"F11", L"Schermo intero"}, {L"F1", L"Questo aiuto"}};
     for (int i = 0; i < 16; ++i) { const F x = i < 8 ? 262 : 660, y = 172 + (i % 8) * 31.f; text(g, k[i][0], Semi, 18, x, y, C(ORANGE)); text(g, k[i][1], Body, 16, x + 130, y, C(CREAM)); }

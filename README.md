@@ -1,6 +1,6 @@
 # Firing Order per Windows e Android
 
-Interfacce in italiano per [Firing Order](https://github.com/Meenic/firing-order) di Meenic (licenza MIT). Ideate da Mario Spiezio.
+Interfacce in italiano per [Firing Order](https://github.com/Meenic/firing-order) di Meenic (licenza MIT). Ideate da spimari.
 
 Ogni 6 ore il repository controlla l'originale: se è cambiato ricompila le due app, le prova e le pubblica nelle Release, da cui si aggiornano da sole.
 
